@@ -1,12 +1,11 @@
 //! Live crew feed for the left sub-agent pane.
 //!
-//! The pane shows John's crew and lights up whichever one is working. The
-//! feed is the public crew-status document at
-//! `https://chat.micro-tech.xyz/crew-status.json` (see the README and
-//! `crew-status-feed-spec.md`): one JSON document carrying the roster in
-//! pane order plus each agent's latest status, refreshed by the KVM writer
-//! job from the hub `crew` room. This module polls it every 5 seconds and
-//! emits a `crew-update` event the shell renders.
+//! The pane shows John's crew — Surveyor 1, Code Ranger 1, Code Reviewer,
+//! Quartermaster, Sapper 1, Artificer 1, Marshal 1 — and lights up whichever
+//! one is working. The feed is the chat hub's `crew` room: when Cobble jr dispatches
+//! a crew member it posts `{"agent": "<name>", "status": "working"|"done"|
+//! "failed", "task": "<short label>"}` there, and this module applies the
+//! post to the pane state and emits a `crew-update` event the shell renders.
 //!
 //! The roster is dynamic: a new agent appears in the pane as soon as the
 //! feed lists it — no code change, no rebuild. The hardcoded [`ROSTER`]

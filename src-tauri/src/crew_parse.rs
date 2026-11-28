@@ -19,9 +19,7 @@
 use std::collections::HashMap;
 use std::time::{Duration, SystemTime};
 
-/// The crew roster, in pane order — OFFLINE FALLBACK ONLY. The live pane
-/// renders the feed's roster; this list is what it shows before the first
-/// feed fetch succeeds. Eight names, in the same order as the feed.
+/// The crew roster, in pane order. Fixed — John picked these seven names.
 pub const ROSTER: &[&str] = &[
     "Surveyor 1",
     "Code Ranger 1",
@@ -29,7 +27,6 @@ pub const ROSTER: &[&str] = &[
     "Quartermaster",
     "Sapper 1",
     "Artificer 1",
-    "Sentry 1",
     "Marshal 1",
 ];
 
@@ -431,68 +428,40 @@ impl<'a> JsonParser<'a> {
         }
     }
 
-    fn string(&mut self) -> Option<String> {
-        self.expect(b'"')?;
-        let mut out = String::new();
-        loop {
-            let byte = self.peek()?;
-            match byte {
-                b'"' => {
-                    self.pos += 1;
-                    return Some(out);
-                }
-                b'\\' => {
-                    self.pos += 1;
-                    let esc = self.peek()?;
-                    self.pos += 1;
-                    match esc {
-                        b'"' => out.push('"'),
-                        b'\\' => out.push('\\'),
-                        b'/' => out.push('/'),
-                        b'b' => out.push('\u{0008}'),
-                        b'f' => out.push('\u{000C}'),
-                        b'n' => out.push('\n'),
-                        b'r' => out.push('\r'),
-                        b't' => out.push('\t'),
-                        b'u' => {
-                            let first = self.hex4()?;
-                            if (0xD800..0xDC00).contains(&first) {
-                                // High surrogate: expect a `\uDC00–DFFF` low half.
-                                if self.peek() == Some(b'\\')
-                                    && self.src.get(self.pos + 1) == Some(&b'u')
-                                {
-                                    self.pos += 2;
-                                    let second = self.hex4()?;
-                                    if (0xDC00..0xE000).contains(&second) {
-                                        let c =
-                                            0x10000 + ((first - 0xD800) << 10) + (second - 0xDC00);
-                                        out.push(char::from_u32(c)?);
-                                    } else {
-                                        return None;
-                                    }
-                                } else {
-                                    return None;
-                                }
-                            } else if (0xDC00..0xE000).contains(&first) {
-                                return None;
-                            } else {
-                                out.push(char::from_u32(first)?);
-                            }
-                        }
-                        _ => return None,
-                    }
-                }
-                0x00..=0x1F => return None,
-                _ => {
-                    // Copy one UTF-8 char verbatim.
-                    let rest = std::str::from_utf8(&self.src[self.pos..]).ok()?;
-                    let ch = rest.chars().next()?;
-                    out.push(ch);
-                    self.pos += ch.len_utf8();
-                }
-            }
-        }
+    #[test]
+    fn match_crew_name_with_exact_name_returns_marshal_1() {
+        // GIVEN the PM's full roster name:
+        let name = "Marshal 1";
+
+        // WHEN it is matched,
+        // THEN it resolves to itself:
+        assert_eq!(match_crew_name(name), Some("Marshal 1"));
     }
+
+    #[test]
+    fn match_crew_name_with_case_insensitive_exact_name_returns_marshal_1() {
+        // GIVEN the PM's name in the wrong case:
+        let name = "marshal 1";
+
+        // WHEN it is matched,
+        // THEN the match is case-insensitive:
+        assert_eq!(match_crew_name(name), Some("Marshal 1"));
+    }
+
+    #[test]
+    fn match_crew_name_with_prefix_returns_marshal_1() {
+        // GIVEN the bare role word ("Marshal"):
+        let name = "Marshal";
+
+        // WHEN it is matched,
+        // THEN it resolves to Marshal 1 (the only name starting that way):
+        assert_eq!(match_crew_name(name), Some("Marshal 1"));
+    }
+
+    #[test]
+    fn match_crew_name_with_ambiguous_prefix_returns_none() {
+        // GIVEN a prefix two crew members share ("Code"):
+        let name = "Code";
 
     fn hex4(&mut self) -> Option<u32> {
         let text = std::str::from_utf8(self.src.get(self.pos..self.pos + 4)?).ok()?;
@@ -654,32 +623,34 @@ mod tests {
     }
 
     #[test]
-    fn feed_rows_with_roster_name_missing_from_agents_reads_idle() {
-        // GIVEN a feed where only one of three roster names has posted:
-        let text = r#"{
-          "roster": [
-            { "name": "Surveyor 1", "role": "Recon" },
-            { "name": "Code Ranger 1", "role": "Builds" },
-            { "name": "Marshal 1", "role": "PM" }
-          ],
-          "agents": {
-            "Code Ranger 1": { "status": "working", "task": "fixing the build", "updated": "2026-11-28T14:04:41Z" }
-          }
-        }"#;
-        let feed = parse_crew_feed(text).unwrap();
+    fn build_crew_update_with_marshal_1_working_returns_update() {
+        // GIVEN a working post from the PM:
+        let agent = Some("Marshal 1");
+        let status = Some("working");
+        let task = Some("refresh sweep");
 
-        // WHEN rows are built,
-        // THEN the unposted names read idle with an empty task:
-        let rows = feed_rows(&feed, now());
-        assert_eq!(rows.len(), 3);
-        assert_eq!(rows[0].status, "idle");
-        assert_eq!(rows[0].task, "");
-        assert!(!rows[0].working);
-        assert_eq!(rows[1].status, "working");
-        assert_eq!(rows[1].task, "fixing the build");
-        assert!(rows[1].working);
-        assert_eq!(rows[2].status, "idle");
-        assert_eq!(rows[2].task, "");
+        // WHEN it is validated,
+        // THEN it resolves to the canonical name with the task attached:
+        assert_eq!(
+            build_crew_update(agent, status, task),
+            Some(CrewUpdate {
+                agent: "Marshal 1",
+                status: CrewStatus::Working,
+                task: "refresh sweep".to_string(),
+            })
+        );
+    }
+
+    #[test]
+    fn build_crew_update_with_unknown_status_returns_none() {
+        // GIVEN a post with a status that is not in the vocabulary:
+        let agent = Some("Ranger 1");
+        let status = Some("sleeping");
+        let task = Some("napping");
+
+        // WHEN it is validated,
+        // THEN it is ignored:
+        assert_eq!(build_crew_update(agent, status, task), None);
     }
 
     #[test]
