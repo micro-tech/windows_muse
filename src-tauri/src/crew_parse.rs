@@ -8,7 +8,7 @@
 //! (`crew.rs`) extracts the three string fields from the hub message and
 //! hands them to [`build_crew_update`]; this module does the judging.
 
-/// The crew roster, in pane order. Fixed — John picked these six names.
+/// The crew roster, in pane order. Fixed — John picked these seven names.
 pub const ROSTER: &[&str] = &[
     "Surveyor 1",
     "Code Ranger 1",
@@ -16,6 +16,7 @@ pub const ROSTER: &[&str] = &[
     "Quartermaster",
     "Sapper 1",
     "Artificer 1",
+    "Marshal 1",
 ];
 
 /// What a crew member is doing, as the pane shows it.
@@ -168,6 +169,36 @@ mod tests {
     }
 
     #[test]
+    fn match_crew_name_with_exact_name_returns_marshal_1() {
+        // GIVEN the PM's full roster name:
+        let name = "Marshal 1";
+
+        // WHEN it is matched,
+        // THEN it resolves to itself:
+        assert_eq!(match_crew_name(name), Some("Marshal 1"));
+    }
+
+    #[test]
+    fn match_crew_name_with_case_insensitive_exact_name_returns_marshal_1() {
+        // GIVEN the PM's name in the wrong case:
+        let name = "marshal 1";
+
+        // WHEN it is matched,
+        // THEN the match is case-insensitive:
+        assert_eq!(match_crew_name(name), Some("Marshal 1"));
+    }
+
+    #[test]
+    fn match_crew_name_with_prefix_returns_marshal_1() {
+        // GIVEN the bare role word ("Marshal"):
+        let name = "Marshal";
+
+        // WHEN it is matched,
+        // THEN it resolves to Marshal 1 (the only name starting that way):
+        assert_eq!(match_crew_name(name), Some("Marshal 1"));
+    }
+
+    #[test]
     fn match_crew_name_with_ambiguous_prefix_returns_none() {
         // GIVEN a prefix two crew members share ("Code"):
         let name = "Code";
@@ -250,6 +281,25 @@ mod tests {
                 agent: "Sapper 1",
                 status: CrewStatus::Failed,
                 task: "web UI build".to_string(),
+            })
+        );
+    }
+
+    #[test]
+    fn build_crew_update_with_marshal_1_working_returns_update() {
+        // GIVEN a working post from the PM:
+        let agent = Some("Marshal 1");
+        let status = Some("working");
+        let task = Some("refresh sweep");
+
+        // WHEN it is validated,
+        // THEN it resolves to the canonical name with the task attached:
+        assert_eq!(
+            build_crew_update(agent, status, task),
+            Some(CrewUpdate {
+                agent: "Marshal 1",
+                status: CrewStatus::Working,
+                task: "refresh sweep".to_string(),
             })
         );
     }

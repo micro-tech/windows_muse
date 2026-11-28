@@ -1,8 +1,8 @@
 //! Live crew feed for the left sub-agent pane.
 //!
 //! The pane shows John's crew — Surveyor 1, Code Ranger 1, Code Reviewer,
-//! Quartermaster, Sapper 1, Artificer 1 — and lights up whichever one is
-//! working. The feed is the chat hub's `crew` room: when Cobble jr dispatches
+//! Quartermaster, Sapper 1, Artificer 1, Marshal 1 — and lights up whichever
+//! one is working. The feed is the chat hub's `crew` room: when Cobble jr dispatches
 //! a crew member it posts `{"agent": "<name>", "status": "working"|"done"|
 //! "failed", "task": "<short label>"}` there, and this module applies the
 //! post to the pane state and emits a `crew-update` event the shell renders.
