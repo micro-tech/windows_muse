@@ -7,25 +7,27 @@
 //! "failed", "task": "<short label>"}` there, and this module applies the
 //! post to the pane state and emits a `crew-update` event the shell renders.
 //!
-//! The app only READS the room. Posts come from Cobble jr at runtime (the
-//! sandbox never sends them — see the README contract).
+//! The roster is dynamic: a new agent appears in the pane as soon as the
+//! feed lists it — no code change, no rebuild. The hardcoded [`ROSTER`]
+//! in `crew_parse.rs` is only the offline fallback, shown before the
+//! first feed fetch succeeds.
 //!
-//! Tolerance is the whole point: the room is a chat room, so malformed
-//! posts, unknown agents, unknown statuses, and posts from senders outside
-//! the allowed list are ignored silently. Nothing here can crash the pane.
+//! No hub token is involved: the feed is public, so the pane works with
+//! no hub config at all. On fetch failure the last good feed stays on
+//! screen and the feed is marked stale; the pane never blanks. A
+//! malformed feed is the same as a failed fetch — the last good feed
+//! stays, stale is set, nothing crashes.
 
-use crate::config::HubConfig;
-use crate::crew_parse::{build_crew_update, CrewStatus, CrewUpdate, ROSTER};
+use crate::config::load_crew_feed_url;
+use crate::crew_parse::{feed_rows, parse_crew_feed, Feed, FeedRow, ROSTER};
 use serde::Serialize;
-use serde_json::Value;
-use std::collections::HashMap;
 use std::sync::Mutex;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, SystemTime};
 use tauri::{AppHandle, Emitter, Manager};
 
-/// How long a done/failed state stays visible before the row goes idle again.
-const DONE_DISPLAY: Duration = Duration::from_secs(10);
+/// How often the pane polls the crew-status feed.
+const FEED_POLL_INTERVAL: Duration = Duration::from_secs(5);
 
 /// One row of the left sub-agent pane.
 #[derive(Debug, Clone, Serialize)]
@@ -36,164 +38,141 @@ pub struct AgentRow {
     pub working: bool,
 }
 
-#[derive(Debug, Clone)]
-struct CrewAgentState {
-    status: CrewStatus,
-    task: String,
-    since: Instant,
+/// Whether the crew feed is live or stale (the last fetch failed or the
+/// last fetch returned a malformed feed). Served by `get_crew_feed_status`
+/// and emitted as a `crew-feed-status` event whenever it changes.
+#[derive(Debug, Clone, Serialize)]
+pub struct CrewFeedStatus {
+    pub stale: bool,
 }
 
-impl Default for CrewAgentState {
-    fn default() -> Self {
-        Self {
-            status: CrewStatus::Idle,
-            task: String::new(),
-            since: Instant::now(),
+/// The pane's live state: the last good feed, or nothing yet.
+/// Missing feed reads as the fallback roster, all idle — the pane still
+/// shows the roster exactly like the scaffold did.
+#[derive(Default)]
+pub struct CrewState {
+    feed: Mutex<Option<Feed>>,
+    stale: Mutex<bool>,
+}
+
+impl CrewState {
+    /// Apply freshly fetched feed text. A good parse replaces the stored
+    /// feed and clears stale; a bad parse keeps the last good feed and
+    /// marks stale.
+    pub fn apply_feed(&self, text: &str) {
+        match parse_crew_feed(text) {
+            Some(feed) => {
+                let mut slot = self
+                    .feed
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                *slot = Some(feed);
+                *self
+                    .stale
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = false;
+            }
+            None => self.mark_stale(),
+        }
+    }
+
+    /// Mark the feed stale without touching the stored feed: the last
+    /// good feed stays on screen.
+    pub fn mark_stale(&self) {
+        *self
+            .stale
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = true;
+    }
+
+    /// True when the last fetch failed or returned a malformed feed.
+    pub fn is_stale(&self) -> bool {
+        *self
+            .stale
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Rows for the pane, in feed roster order (or fallback order when
+    /// no feed has ever loaded). A done/failed row older than the
+    /// display window reads as idle here — the age is evaluated at
+    /// render time from the feed's per-agent timestamps, so a stale done
+    /// flips to idle on the next poll even if the feed text is unchanged.
+    pub fn rows(&self) -> Vec<AgentRow> {
+        let feed = self
+            .feed
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match feed.as_ref() {
+            Some(feed) => feed_rows(feed, SystemTime::now())
+                .into_iter()
+                .map(to_agent_row)
+                .collect(),
+            None => ROSTER
+                .iter()
+                .map(|name| AgentRow {
+                    name: name.to_string(),
+                    status: "idle".to_string(),
+                    task: String::new(),
+                    working: false,
+                })
+                .collect(),
         }
     }
 }
 
-/// The pane's live state: one entry per crew member that has posted.
-/// Missing entries read as idle — a hub that is unconfigured or a room that
-/// is empty shows the roster idle, exactly like the scaffold did.
-#[derive(Default)]
-pub struct CrewState {
-    agents: Mutex<HashMap<String, CrewAgentState>>,
-}
-
-impl CrewState {
-    /// Apply a validated update, stamping it with the current time so the
-    /// idle reset can tell a stale update from a newer one. Returns the
-    /// stamp, for the caller to hand to [`schedule_idle_reset`].
-    pub fn apply(&self, update: CrewUpdate) -> Instant {
-        let since = Instant::now();
-        // A poisoned mutex still yields its map (single-insert operations
-        // have no multi-step invariant to protect), so take it either way.
-        let mut agents = self
-            .agents
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        agents.insert(
-            update.agent.to_string(),
-            CrewAgentState {
-                status: update.status,
-                task: update.task,
-                since,
-            },
-        );
-        since
-    }
-
-    /// Rows for the pane, in roster order. A done/failed row older than
-    /// [`DONE_DISPLAY`] reads as idle here too (belt to the delayed reset's
-    /// braces — the pane never shows a stale "done" even if the reset
-    /// thread is late).
-    pub fn rows(&self) -> Vec<AgentRow> {
-        let agents = self
-            .agents
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        rows_from(&agents)
+fn to_agent_row(row: FeedRow) -> AgentRow {
+    AgentRow {
+        name: row.name,
+        status: row.status.to_string(),
+        task: row.task,
+        working: row.working,
     }
 }
 
-/// Build pane rows from an agent map. Kept separate so the idle-reset thread
-/// can render the same rows without re-locking.
-fn rows_from(agents: &HashMap<String, CrewAgentState>) -> Vec<AgentRow> {
-    ROSTER
-        .iter()
-        .map(|name| {
-            let (status, task, working) = match agents.get(*name) {
-                Some(state) if state.status == CrewStatus::Working => {
-                    ("working", state.task.clone(), true)
-                }
-                Some(state)
-                    if matches!(state.status, CrewStatus::Done | CrewStatus::Failed)
-                        && state.since.elapsed() < DONE_DISPLAY =>
-                {
-                    (
-                        if state.status == CrewStatus::Done {
-                            "done"
-                        } else {
-                            "failed"
-                        },
-                        state.task.clone(),
-                        false,
-                    )
-                }
-                _ => ("idle", String::new(), false),
-            };
-            AgentRow {
-                name: name.to_string(),
-                status: status.to_string(),
-                task,
-                working,
-            }
-        })
-        .collect()
-}
-
-/// After a done/failed update, put the row back to idle once [`DONE_DISPLAY`]
-/// has passed. Runs on a throwaway thread so the poll loop never waits on
-/// it. The reset only fires if the row still holds this exact update — a
-/// newer post (working again, or a newer done/failed) wins and the stale
-/// reset does nothing.
-fn schedule_idle_reset(app: AppHandle, agent: &'static str, since: Instant) {
-    thread::spawn(move || {
-        thread::sleep(DONE_DISPLAY);
-        let Some(state) = app.try_state::<CrewState>() else {
-            return;
-        };
-        let rows = {
-            let mut agents = state
-                .agents
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let still_same = agents
-                .get(agent)
-                .map(|s| s.since == since && s.status != CrewStatus::Working)
-                .unwrap_or(false);
-            if still_same {
-                agents.insert(agent.to_string(), CrewAgentState::default());
-            }
-            rows_from(&agents)
-        };
-        let _ = app.emit("crew-update", rows);
-    });
-}
-
-/// Handle one message from the `crew` room.
+/// Poll the crew-status feed every 5 seconds and refresh the pane.
 ///
-/// Only posts from allowed senders (the same list as the command watcher —
-/// the hub stamps the sender from the token, so a random room member cannot
-/// light up the pane) move anything, and only well-formed JSON with a known
-/// agent and a known status. Everything else is ignored silently.
-pub fn handle_crew_post(app: &AppHandle, config: &HubConfig, message: &Value) {
-    let sender = message.get("sender").and_then(|s| s.as_str()).unwrap_or("");
-    if !config.allowed_senders.iter().any(|s| s == sender) {
-        return;
-    }
-    let Some(body) = message.get("body").and_then(|b| b.as_str()) else {
-        return;
-    };
-    let Ok(post) = serde_json::from_str::<Value>(body) else {
-        return;
-    };
-    let Some(update) = build_crew_update(
-        post.get("agent").and_then(|a| a.as_str()),
-        post.get("status").and_then(|s| s.as_str()),
-        post.get("task").and_then(|t| t.as_str()),
-    ) else {
-        return;
-    };
-    let Some(state) = app.try_state::<CrewState>() else {
-        return;
-    };
-    let status = update.status;
-    let agent = update.agent;
-    let since = state.apply(update);
-    if matches!(status, CrewStatus::Done | CrewStatus::Failed) {
-        schedule_idle_reset(app.clone(), agent, since);
-    }
-    let _ = app.emit("crew-update", state.rows());
+/// The feed URL comes from `config.toml` (`crew_feed_url`) when present,
+/// otherwise the default — and it is re-read every cycle, so editing the
+/// config takes effect without a restart. No auth is sent: the feed is
+/// public. A failed fetch or a malformed feed keeps the last good feed
+/// on screen and marks it stale; the pane never blanks. The `crew-update`
+/// event fires after every cycle so the shell re-renders (including the
+/// done/failed expiry, which is evaluated at render time), and a
+/// `crew-feed-status` event fires whenever the stale flag changes.
+pub fn start_crew_feed_watcher(app: AppHandle) {
+    thread::spawn(move || {
+        let client = match reqwest::blocking::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .build()
+        {
+            Ok(client) => client,
+            Err(_) => return,
+        };
+        loop {
+            let url = load_crew_feed_url();
+            let fetched: Result<String, reqwest::Error> = client
+                .get(&url)
+                .send()
+                .and_then(|response| response.error_for_status())
+                .and_then(|response| response.text());
+            if let Some(state) = app.try_state::<CrewState>() {
+                let was_stale = state.is_stale();
+                match fetched {
+                    Ok(text) => state.apply_feed(&text),
+                    Err(_) => state.mark_stale(),
+                }
+                let _ = app.emit("crew-update", state.rows());
+                if state.is_stale() != was_stale {
+                    let _ = app.emit(
+                        "crew-feed-status",
+                        CrewFeedStatus {
+                            stale: state.is_stale(),
+                        },
+                    );
+                }
+            }
+            thread::sleep(FEED_POLL_INTERVAL);
+        }
+    });
 }

@@ -16,10 +16,14 @@ hub_url = "https://chat.micro-tech.xyz"
 hub_token = "PASTE_YOUR_HUB_TOKEN_HERE"
 
 # Senders whose `!` commands the watcher will run. The hub stamps the sender
-# from the token, so only these two can drive the terminal. The same list
-# also gates `crew`-room posts — only these senders can light up the
-# sub-agent pane.
+# from the token, so only these two can drive the terminal.
 allowed_senders = ["cobble-jr", "john"]
+
+# Crew-status feed URL for the sub-agent pane. The pane polls this public
+# document every 5 seconds; no hub token is needed for it. Defaults to the
+# URL below when the key is absent, so the pane works with no config file
+# at all. Only change this if the feed ever moves.
+# crew_feed_url = "https://chat.micro-tech.xyz/crew-status.json"
 
 # This app's hub agent name, for the `to` addressing check: a structured
 # `!` message addressed to a different agent is ignored entirely (no run,

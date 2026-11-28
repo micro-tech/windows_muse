@@ -3,8 +3,10 @@
 //! Two files live in the app's config directory (see [`app_config_dir`]):
 //! - `config.toml` — hub credentials (URL, token, allowed senders), the
 //!   app's agent name (`agent_name`, default `"john"`) for the `to`
-//!   addressing check, and MCP servers (`[mcp.servers.<name>]`, default
-//!   none configured) for the `how: "mcp"` path. John fills this in
+//!   addressing check, MCP servers (`[mcp.servers.<name>]`, default
+//!   none configured) for the `how: "mcp"` path, and the optional
+//!   `crew_feed_url` for the sub-agent pane (default
+//!   `https://chat.micro-tech.xyz/crew-status.json`). John fills this in
 //!   on-machine; the repo ships only `config.example.toml` with a
 //!   placeholder. Never commit a real token.
 //! - `settings.json` — UI preferences (currently just the WebView zoom level).
@@ -114,6 +116,14 @@ pub fn app_config_dir() -> Option<PathBuf> {
     }
 }
 
+/// The crew-status feed URL the sub-agent pane polls, when `config.toml`
+/// carries no `crew_feed_url` key (or no config file exists at all).
+pub const DEFAULT_CREW_FEED_URL: &str = "https://chat.micro-tech.xyz/crew-status.json";
+
+fn default_crew_feed_url() -> String {
+    DEFAULT_CREW_FEED_URL.to_string()
+}
+
 /// Read the hub config. Returns `None` when the file is missing, unreadable,
 /// or holds a placeholder/empty token — in all of those cases the hub watcher
 /// stays disabled and the UI says so, rather than the app failing to start.
@@ -129,6 +139,36 @@ pub fn load_hub_config() -> Option<HubConfig> {
         return None;
     }
     Some(config)
+}
+
+/// The crew-status feed URL the sub-agent pane polls.
+///
+/// Read from `config.toml` (`crew_feed_url`) when present, otherwise the
+/// default. No hub token is needed: the feed is public, so the pane works
+/// with no config file at all — a missing file, an unreadable file, or a
+/// file without the key all fall back to the default. An empty value
+/// falls back too, so a blank key can never wedge the pane.
+pub fn load_crew_feed_url() -> String {
+    #[derive(Deserialize)]
+    struct FeedUrlConfig {
+        #[serde(default = "default_crew_feed_url")]
+        crew_feed_url: String,
+    }
+    let Some(path) = app_config_dir().map(|d| d.join("config.toml")) else {
+        return default_crew_feed_url();
+    };
+    let Ok(text) = fs::read_to_string(path) else {
+        return default_crew_feed_url();
+    };
+    let Ok(config) = toml::from_str::<FeedUrlConfig>(&text) else {
+        return default_crew_feed_url();
+    };
+    let url = config.crew_feed_url.trim().to_string();
+    if url.is_empty() {
+        default_crew_feed_url()
+    } else {
+        url
+    }
 }
 
 /// Load UI settings, defaulting to zoom 1.0 when the file is missing or bad.

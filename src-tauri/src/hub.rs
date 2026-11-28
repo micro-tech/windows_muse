@@ -1,18 +1,15 @@
-//! Chat-hub watchers: agent commands for the bottom terminal, and the crew
-//! feed for the left sub-agent pane.
+//! Chat-hub watcher: agent commands for the bottom terminal.
 //!
-//! The bottom terminal is agent-runnable: one loop polls the chat hub's
-//! `command` room (the same room Helix's chat-command loop watches), and when
-//! a message arrives from an allowed sender (cobble-jr, john) starting with
-//! `!`, it runs the rest of the message as an agent command in the terminal
-//! and POSTs the output back to the room.
+//! One loop polls the chat hub's `command` room (the same room Helix's
+//! chat-command loop watches), and when a message arrives from an allowed
+//! sender (cobble-jr, john) starting with `!`, it runs the rest of the
+//! message as an agent command in the terminal and POSTs the output back
+//! to the room.
 //!
-//! The left pane is fed the same way: a second loop polls the hub's `crew`
-//! room, and each JSON post there (`{"agent": ..., "status": ..., "task": ...}`)
-//! lights up (or clears) one crew member in the pane — see `crew.rs` for the
-//! contract. Both rooms share one poll loop (`poll_room`) and one config, so
-//! a single hub token covers both; each room gets its own thread, cursor, and
-//! seed flag, so a slow command in one room never starves the other.
+//! The left sub-agent pane used to be fed the same way, from the hub's
+//! `crew` room. It no longer is: the pane reads the public crew-status
+//! feed instead (see `crew.rs` — no hub token needed, roster is dynamic).
+//! This module now owns only the `command` room.
 //!
 //! Why polling, not the hub's long-poll `chat_watch`: a 5-second poll is the
 //! simplest correct loop for a scaffold, and it needs no persistent connection
@@ -75,8 +72,8 @@ pub struct HubStatus {
 /// The watcher's shared status, kept in app state.
 pub type HubStatusState = std::sync::Mutex<HubStatus>;
 
-/// Start the hub watchers on background threads. Returns immediately; the
-/// loops run for the life of the app.
+/// Start the hub watcher on a background thread. Returns immediately; the
+/// loop runs for the life of the app.
 pub fn start_hub_watcher(app: AppHandle) {
     let client = match reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(10))
@@ -94,12 +91,8 @@ pub fn start_hub_watcher(app: AppHandle) {
     };
 
     // The command watcher owns the hub status the UI shows (configured /
-    // last error). The crew watcher does not touch it: a crew fetch failing
-    // is indistinguishable from an empty room to the pane (it just stays
-    // idle), and the same hub and config back both rooms, so the command
-    // thread's status already says whether the hub is reachable.
-    start_command_watcher(app.clone(), client.clone());
-    start_crew_watcher(app, client);
+    // last error).
+    start_command_watcher(app, client);
 }
 
 /// The `command`-room watcher: runs `!` commands from allowed senders in
@@ -162,37 +155,6 @@ fn start_command_watcher(app: AppHandle, client: reqwest::blocking::Client) {
                 Ok(()) => set_status(&app, true, None),
                 Err(err) => set_status(&app, true, Some(err)),
             }
-            thread::sleep(POLL_INTERVAL);
-        }
-    });
-}
-
-/// The `crew`-room watcher: applies JSON crew posts to the left pane.
-/// A missing config just leaves the pane idle (the roster with no working
-/// agent) — the hub-status dot already says "not configured" via the
-/// command watcher.
-fn start_crew_watcher(app: AppHandle, client: reqwest::blocking::Client) {
-    thread::spawn(move || {
-        // Cursor: the newest message id seen. Seeded on the first poll without
-        // handling anything, so a restart never lights the pane from stale posts.
-        let mut last_seen_id: Option<u64> = None;
-        let mut seeded = false;
-
-        loop {
-            let Some(config) = load_hub_config() else {
-                thread::sleep(CONFIG_RETRY_INTERVAL);
-                continue;
-            };
-            let _ = poll_room(
-                &client,
-                &config,
-                "crew",
-                &mut last_seen_id,
-                &mut seeded,
-                &mut |message| {
-                    crate::crew::handle_crew_post(&app, &config, message);
-                },
-            );
             thread::sleep(POLL_INTERVAL);
         }
     });
