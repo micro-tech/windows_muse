@@ -50,24 +50,35 @@ The header has A− / A+ buttons, a slider (50%–300%), and a reset. It sets th
 
 ## Sub-agent pane — live crew feed
 
-The left pane shows John's crew — Surveyor 1, Code Ranger 1, Code Reviewer, Quartermaster, Sapper 1, Artificer 1 — and lights up whichever one is working. The feed is the chat hub's `crew` room, using the same config and token as the command watcher (one token covers both rooms).
+The left pane shows John's crew and lights up whichever one is working. The feed is the public crew-status document at `https://chat.micro-tech.xyz/crew-status.json` — no hub token is needed for the pane. The app polls it every 5 seconds and renders the rows in the feed's roster order.
 
-### The contract (for whoever posts to the room)
-
-A post in the `crew` room is a JSON object as the message body:
+### The feed format
 
 ```json
-{"agent": "Code Ranger 1", "status": "working", "task": "fixing the build"}
+{
+  "updated": "2026-11-28T14:05:00Z",
+  "feed": "crew-status",
+  "version": 1,
+  "roster": [
+    { "name": "Surveyor 1", "role": "Recon and task lists" },
+    { "name": "Code Ranger 1", "role": "Builds" }
+  ],
+  "agents": {
+    "Code Ranger 1": { "status": "working", "task": "fixing the build", "updated": "2026-11-28T14:04:41Z" }
+  }
+}
 ```
 
-- `agent` — a crew name. The full name works, any casing; so do unambiguous shorthands: `"Ranger 1"` for Code Ranger 1, `"Reviewer"` for Code Reviewer, `"Surveyor"` for Surveyor 1. An input that could be two crew members (`"1"`, `"Code"`) matches nothing — guessing wrong is worse than ignoring the post. Unknown names are ignored.
-- `status` — one of `"working"`, `"done"`, `"failed"`. Anything else is ignored.
+- `roster` — the pane order. A name in `roster` with no entry in `agents` reads as `idle` with an empty task. A name in `agents` but not in `roster` is ignored.
+- `status` — one of `"idle"`, `"working"`, `"done"`, `"failed"`. Anything else reads as idle.
 - `task` — a short label of what the agent is doing, shown under the name while it works (and briefly while it shows done/failed). Optional; missing means empty.
-- Only posts from allowed senders (`cobble-jr`, `john` — the same list as the command watcher) move the pane. The hub stamps the sender from the token, so a random room member cannot light it up.
+- `updated` — ISO 8601 UTC, when that agent's last post arrived.
 
-Behavior: a `"working"` post shows the spinner on that agent plus the task label. A `"done"`/`"failed"` post clears the spinner and shows the done/failed state for 10 seconds, then the row goes back to idle. If the hub is not configured, or the room is empty, the pane shows the whole roster idle. Malformed posts are ignored silently — the room is a chat room, not a place to crash over. On startup the watcher seeds its cursor to the newest message, so a stale post from before launch never lights up the pane.
+Behavior: a `"working"` entry shows the spinner on that agent plus the task label. A `"done"`/`"failed"` entry clears the spinner and shows the done/failed state for 10 seconds, then the row goes back to idle (the age is judged from `updated` at render time). The roster is dynamic: a new agent appears in the pane as soon as the feed lists it — no code change, no rebuild. If the feed has never loaded, the pane shows the built-in fallback roster (all eight crew members) idle.
 
-Posts come from Cobble jr at runtime: when it dispatches a crew member it posts `working` with the task label, then `done` or `failed` when that member finishes. The app only reads the room — it never posts there.
+If a fetch fails, or the feed is malformed, the pane keeps showing the last good feed and the note under the list reads "Crew feed: stale — showing last update." It never blanks. The feed URL is configurable in `config.toml` (`crew_feed_url`); the default is the URL above, so the pane works with no config file at all.
+
+The feed itself is published by a writer job on the KVM, which reads the hub `crew` room (the hub token stays server-side) and writes the public JSON. Cobble jr still posts `working`/`done`/`failed` to the hub room when it dispatches a crew member; the app just no longer reads the room directly.
 
 ## Build and run (on the ASUS, Windows)
 
@@ -139,17 +150,17 @@ muse-windows-app/
       main.rs              # entry: child WebView, zoom, Tauri commands
       allowlist.rs         # agent-command allowlist + metachar rejection (+ tests)
       config.rs            # hub config + settings (zoom) load/save
-      crew.rs              # crew pane state + `crew`-room posts -> `crew-update` events
-      crew_parse.rs        # crew message validation + name matching, std-only (+ tests)
+      crew.rs              # crew pane state + feed polling -> `crew-update` events
+      crew_parse.rs        # feed parsing + row building, std-only (+ tests)
       terminal.rs          # run commands, stream output to the terminal
-      hub.rs               # chat-hub watchers: `command` room + `crew` room
+      hub.rs               # chat-hub watcher: `command` room only
 ```
 
 ## Known limitations / follow-ups
 
 - **Tauri `unstable` feature:** `Window::add_child` (the child WebView API) is behind Tauri's `unstable` feature. If Tauri stabilizes it, drop the flag from `src-tauri/Cargo.toml`. If the child WebView misbehaves on Windows, the fallback is a second window for muse.ai instead of a child WebView.
-- **Hub watchers poll** every 5 seconds — both the `command` room and the `crew` room. Upgrading to the hub's long-poll `chat_watch` is a follow-up.
-- **Crew done/failed shows for 10 seconds**, then the row goes back to idle. A newer post for the same agent always wins over a pending reset.
+- **The command watcher polls** the hub every 5 seconds; **the crew pane polls** the crew-status feed every 5 seconds. Upgrading the command watcher to the hub's long-poll `chat_watch` is a follow-up.
+- **Crew done/failed shows for 10 seconds**, then the row goes back to idle. The age is judged from the feed's per-agent timestamp at render time, so a newer feed always wins.
 - **No JSON envelope (yet):** the watcher handles `!` + plain command text through the allowlist. Helix's `!` + JSON envelope (`how`/`which`/`time`/`scope`) is not parsed here — a follow-up if the app should accept structured tasks.
 - **Terminal is a simple scrollback + input line**, not a full terminal emulator. xterm.js is the upgrade path if the simple terminal is not enough (it would replace the scrollback div, not the Rust backend).
 - **Terminal height is fixed (220px).** A draggable splitter between the main view and the terminal is a follow-up.

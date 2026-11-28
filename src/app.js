@@ -45,7 +45,7 @@
 
   // --- Agents pane (live crew feed — see README "Sub-agent pane"). ---
   // Initial load comes from get_agents; afterwards the Rust backend emits
-  // a crew-update event whenever a `crew`-room post changes the pane.
+  // a crew-update event after each feed poll.
   function renderAgents(agents) {
     var list = document.getElementById("agent-list");
     list.innerHTML = "";
@@ -87,6 +87,27 @@
       .then(renderAgents)
       .catch(function (err) {
         console.error("get_agents failed:", err);
+      });
+  }
+
+  // --- Crew feed status (live vs stale). ---
+  // The pane polls the public crew-status feed; when a fetch fails the
+  // Rust backend keeps the last good feed and marks it stale. The note
+  // under the agent list says so, instead of the pane silently going
+  // out of date.
+  function renderFeedStatus(status) {
+    var note = document.getElementById("agents-note");
+    note.textContent = status.stale
+      ? "Crew feed: stale — showing last update."
+      : "Crew feed: live.";
+  }
+
+  function refreshFeedStatus() {
+    if (!invoke) return;
+    invoke("get_crew_feed_status")
+      .then(renderFeedStatus)
+      .catch(function (err) {
+        console.error("get_crew_feed_status failed:", err);
       });
   }
 
@@ -221,6 +242,9 @@
     listen("hub-status", function (event) {
       renderHubStatus(event.payload);
     });
+    listen("crew-feed-status", function (event) {
+      renderFeedStatus(event.payload);
+    });
     listen("crew-update", function (event) {
       renderAgents(event.payload);
     });
@@ -237,6 +261,7 @@
     );
   } else {
     loadAgents();
+    refreshFeedStatus();
     invoke("get_zoom").then(applyZoom).catch(function () {});
     refreshHubStatus();
     setInterval(refreshHubStatus, 10000);

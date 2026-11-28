@@ -30,7 +30,7 @@ mod mcp;
 mod terminal;
 
 use config::{clamp_zoom, load_settings, save_settings};
-use crew::{AgentRow, CrewState};
+use crew::{AgentRow, CrewFeedStatus, CrewState};
 use hub::{start_hub_watcher, HubStatus, HubStatusState};
 use std::sync::Mutex;
 use tauri::{webview::WebviewBuilder, Emitter, LogicalPosition, LogicalSize, Manager, WebviewUrl};
@@ -46,13 +46,21 @@ struct AppState {
 
 /// The sub-agent list the left pane renders.
 ///
-/// Live, not static: the rows come from the crew state, which the `crew`
-/// watcher in `hub.rs` keeps up to date from the chat hub's `crew` room.
-/// With no hub config (or an empty room) every row reads idle, so the pane
-/// still shows the roster exactly as the scaffold did.
+/// Live, not static: the rows come from the crew state, which the feed
+/// watcher in `crew.rs` keeps up to date from the public crew-status
+/// feed. With no feed loaded yet every row reads idle, so the pane still
+/// shows the roster exactly as the scaffold did.
 #[tauri::command]
 fn get_agents(crew: tauri::State<'_, CrewState>) -> Vec<AgentRow> {
     crew.rows()
+}
+
+/// Crew feed status for the UI (is the last feed fetch stale?).
+#[tauri::command]
+fn get_crew_feed_status(crew: tauri::State<'_, CrewState>) -> CrewFeedStatus {
+    CrewFeedStatus {
+        stale: crew.is_stale(),
+    }
 }
 
 /// Position (and size) the muse.ai child WebView over the shell's main-view
@@ -144,6 +152,7 @@ fn main() {
         .manage(CrewState::default())
         .invoke_handler(tauri::generate_handler![
             get_agents,
+            get_crew_feed_status,
             set_muse_view_rect,
             set_zoom,
             get_zoom,
@@ -187,7 +196,10 @@ fn main() {
 
             // The hub watcher runs for the life of the app. If no hub config
             // exists yet it simply reports "not configured" and retries.
+            // The crew feed watcher runs alongside it: the pane reads the
+            // public crew-status feed, no hub token needed.
             start_hub_watcher(app.handle().clone());
+            crew::start_crew_feed_watcher(app.handle().clone());
 
             // Let the shell know the app is ready (it then measures the
             // main-view rectangle and sends it via set_muse_view_rect).
