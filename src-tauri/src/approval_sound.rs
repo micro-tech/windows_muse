@@ -18,7 +18,7 @@
 //! header button) once 2.1 is done and the watcher (2.3) is built.
 
 use crate::config::{app_config_dir, load_settings, save_settings};
-use tauri::Manager;
+use tauri::{Emitter, EventTarget, Listener, Manager};
 
 /// Build the initialization script for the muse.ai child WebView.
 ///
@@ -126,6 +126,46 @@ const INIT_SCRIPT: &str = r#"// Approval-sound init script (injected by the Wind
   alert.beep = beep;
   alert.unlockAudio = unlockAudio;
   window.__MUSE_ALERT = alert;
+
+  // TEMPORARY (task 2.1): answer DOM-dump requests over Tauri events.
+  // dump_dom (Rust) cannot use eval_with_callback: on this page its
+  // callback never fires (WRY's ExecuteScriptWithResult silently drops
+  // the callback when its result is null), so the 15 s wait always
+  // times out. Events use the IPC path instead, which the page CSP does
+  // not block. Remove once 2.1 is done and the watcher (2.3) is built.
+  var dumpListenerInstalled = false;
+  function installDumpListener() {
+    if (dumpListenerInstalled) return true;
+    var ev = window.__TAURI__ && window.__TAURI__.event;
+    if (!ev || typeof ev.listen !== "function" || typeof ev.emit !== "function") return false;
+    dumpListenerInstalled = true;
+    ev.listen("muse-dump-dom-request", function () {
+      var html = "";
+      try {
+        html = document.documentElement ? document.documentElement.outerHTML : "";
+      } catch (e) {
+        html = "ERROR: " + e;
+      }
+      ev.emit("muse-dom-captured", html).catch(function () {
+        console.warn("[muse-alert] muse-dom-captured emit failed");
+      });
+    }).catch(function (err) {
+      console.warn("[muse-alert] muse-dump-dom-request listen failed", err);
+    });
+    return true;
+  }
+  // The Tauri global is normally injected before init scripts run, but
+  // retry briefly in case it is not there yet; give up after ~10 s so a
+  // webview without the event API fails visibly in the console instead
+  // of silently.
+  if (!installDumpListener()) {
+    var dumpAttempts = 0;
+    var dumpTimer = window.setInterval(function () {
+      if (installDumpListener() || ++dumpAttempts >= 40) {
+        window.clearInterval(dumpTimer);
+      }
+    }, 250);
+  }
 })();
 "#;
 
@@ -157,35 +197,49 @@ pub fn get_approval_sound() -> bool {
 }
 
 /// TEMPORARY helper for task 2.1 (live observation of the approval card
-/// DOM on the ASUS). Captures the muse.ai page's full HTML via
-/// `muse.eval_with_callback` and writes it to `approval-dom-dump.html`
-/// in the app config dir (`%APPDATA%\muse-windows-app`), returning the
-/// path. John triggers a real approval, then invokes this to capture the
-/// card's DOM so the detection marker can be pinned (2.1).
+/// DOM on the ASUS). Captures the muse.ai page's full HTML over Tauri
+/// events and writes it to `approval-dom-dump.html` in the app config dir
+/// (`%APPDATA%\muse-windows-app`), returning the path. John triggers a
+/// real approval, then invokes this to capture the card's DOM so the
+/// detection marker can be pinned (2.1).
+///
+/// Why events, not `eval_with_callback`: on this page the eval callback
+/// never fires (WRY's `ExecuteScriptWithResult` silently drops the
+/// callback when its result is null, so the 15 s wait always timed out
+/// even though the page was loaded). The init script (which bypasses the
+/// page CSP) listens for `muse-dump-dom-request` and answers with
+/// `muse-dom-captured` carrying `outerHTML`; the event IPC path does not
+/// use `ExecuteScriptWithResult` at all.
 ///
 /// TEMPORARY — remove once 2.1 is done and the watcher (2.3) is built.
 /// TODO(2.1): remove this command (and its header button) once the
 /// marker is pinned.
 #[tauri::command]
 pub fn dump_dom(app: tauri::AppHandle) -> Result<String, String> {
-    let Some(muse) = app.get_webview("muse") else {
+    // The muse webview must exist (it is the target of the request event).
+    let Some(_muse) = app.get_webview("muse") else {
         return Err("muse webview not found".to_string());
     };
+    // One-shot response listener, registered BEFORE the request is
+    // emitted so the answer cannot arrive before we are listening.
     let (tx, rx) = std::sync::mpsc::channel::<String>();
-    muse.eval_with_callback(
-        "(function(){try{return document.documentElement?document.documentElement.outerHTML:'';}catch(e){return 'ERROR: '+e;}})()",
-        move |json| {
-            let _ = tx.send(json);
-        },
-    )
-    .map_err(|err| err.to_string())?;
+    let listener_id = app.once_any("muse-dom-captured", move |event| {
+        let _ = tx.send(event.payload().to_string());
+    });
+    // Ask the init script for the DOM. If the emit itself fails, drop
+    // the listener we just registered so it does not leak.
+    if let Err(err) = app.emit_to(EventTarget::webview("muse"), "muse-dump-dom-request", ()) {
+        app.unlisten(listener_id);
+        return Err(err.to_string());
+    }
     let json = rx
         .recv_timeout(std::time::Duration::from_secs(15))
         .map_err(|_| {
+            app.unlisten(listener_id);
             "timed out waiting for the muse.ai DOM (page may not have loaded yet)".to_string()
         })?;
-    // The callback receives the JS value JSON-serialized; outerHTML is a
-    // string, so unquote it. Fall back to the raw text if unquoting fails.
+    // The event payload is the HTML JSON-serialized as a string, so
+    // unquote it. Fall back to the raw text if unquoting fails.
     let html: String = serde_json::from_str(&json).unwrap_or(json);
     let Some(dir) = app_config_dir() else {
         return Err("no app config dir".to_string());
