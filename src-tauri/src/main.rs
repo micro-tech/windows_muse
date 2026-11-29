@@ -22,6 +22,7 @@
 //! (`set_muse_view_rect`), so the child WebView sits exactly over it.
 
 mod allowlist;
+mod approval_sound;
 mod config;
 mod crew;
 mod crew_parse;
@@ -156,6 +157,9 @@ fn main() {
             set_muse_view_rect,
             set_zoom,
             get_zoom,
+            approval_sound::set_approval_sound,
+            approval_sound::get_approval_sound,
+            approval_sound::dump_dom,
             run_terminal_command,
             get_hub_status,
         ])
@@ -180,12 +184,19 @@ fn main() {
 
             // The muse.ai child WebView. `.auto_resize()` keeps it tracking
             // window resizes; the shell's set_muse_view_rect corrects the
-            // exact position whenever the layout changes.
+            // exact position whenever the layout changes. The init script
+            // installs the approval-sound alert (window.__MUSE_ALERT:
+            // enabled flag, Web Audio beep, gesture unlock) before page
+            // scripts run on every load; the card watcher (task 2.3) will
+            // be added to it once the marker is pinned (task 2.1).
             let muse = window.add_child(
                 WebviewBuilder::new(
                     "muse",
                     WebviewUrl::External("https://muse.ai".parse().unwrap()),
                 )
+                .initialization_script(approval_sound::build_init_script(
+                    load_settings().approval_sound,
+                ))
                 .auto_resize(),
                 LogicalPosition::new(left, top),
                 LogicalSize::new(width, height),

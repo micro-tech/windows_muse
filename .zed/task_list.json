@@ -23,6 +23,57 @@
       ]
     },
     {
+      "id": 2,
+      "title": "Sound alert when an approval card appears (Windows app)",
+      "description": "John misses approval cards because he is on another screen (gaming / YouTube) when they appear, and the cards expire after ~30 minutes. Add a sound alert to the Windows app that plays when an approval card appears in the muse.ai WebView, with a settings toggle to turn it off. Default: ON. Full plan: SOUND_ALERT_PLAN.md (Surveyor 1, 2026-11-29). The detection marker is NOT pinned yet — task 2.1 (live observation on the ASUS) MUST complete before the watcher (2.3) is written. Do not guess a class name or selector. Branch: ranger-approval-sound off origin/main. PR target: main. Do NOT merge until ASUS verification (2.6) passes.",
+      "status": "pending",
+      "dependencies": [],
+      "priority": "high",
+      "details": "Architecture: Tauri WebviewBuilder::with_initialization_script on the muse.ai child WebView; init script installs a MutationObserver (dedupe per card instance, ~2s cooldown); sound is an in-page Web Audio two-tone beep (880 Hz then 1320 Hz, ~150 ms each), no new Rust dependency, no bundled file. Toggle state baked into the init script at startup as window.__MUSE_ALERT.enabled and updated live via muse.eval. New module src-tauri/src/approval_sound.rs (init-script builder, set/get approval_sound commands, beep script). Toggle: Settings.approval_sound bool, default true, serde default so old settings.json files still parse. Header toggle UI next to zoom controls. Detection: combined matcher (role dialog/alertdialog or approval aria-label; container holding BOTH an Approve-labelled button AND a Deny/Reject-labelled button; approval wording in a card-like container) — at least two signals, never a single class name. Risks: Muse UI drift breaks the matcher silently (re-pin via 2.1); shadow DOM needs piercing; cross-origin iframe is a hard blocker for the init-script approach. Sandbox cannot compile this Tauri app (no GTK3) — ASUS is the only real verification; do not mark task 2 done on sandbox checks alone. BLOCKER (found 2026-11-29, Ranger): src-tauri/src/crew_parse.rs on origin/main (2d87670) does NOT parse — unclosed delimiter, test fn match_crew_name_with_ambiguous_prefix_returns_none left unclosed at line 462 with impl methods hex4/number following. The file parses at 0ec0ea2 (PR #14) but is broken at d0afaea (John's merge 'Merge branch main into ranger-crew-feed-json', Nov 28 14:18) and at 2d87670 — the merge mangled it (it mixed the old 7-name hub-based roster with the new feed-based parser). The crate cannot compile until crew_parse.rs is repaired; the ASUS build will fail on it. Likely fix: restore the 0ec0ea2 version (the feed-based parser PR #14 intended). This is OUT of scope for 2.2/2.4/2.5 — needs its own repair decision.\n\nUNBLOCKED 2026-11-29: the crew_parse.rs blocker is fixed — PR #15 merged (main c478693), and this branch is rebased onto the fixed main. The ASUS build and 2.1 DOM capture can now proceed.",
+      "testStrategy": "Sandbox cannot verify — no GTK3, Tauri does not compile here. ASUS build is the only real verification (see 2.6): (a) real approval beeps; (b) toggle OFF then approval = silence; (c) toggle ON = test beep; (d) typing approve/approval in chat = no beep (no false positives); (e) toggle state persists across restart. Task 2 is done only when all of (a)-(e) pass.",
+      "subtasks": [
+        {
+          "id": "2.1",
+          "status": "pending",
+          "title": "Observe the live approval card DOM on the ASUS and pin the marker (no code)",
+          "details": "Helper ready 2026-11-29 (Ranger): temporary dump_dom Tauri command in approval_sound.rs (eval_with_callback returns document.documentElement.outerHTML, written to approval-dom-dump.html in %APPDATA%\\muse-windows-app) plus a temporary 'Dump DOM (temp)' header button that calls it and prints the path in the terminal pane. How John runs 2.1: pull branch ranger-approval-sound, cargo tauri dev, trigger a real approval, click Dump DOM (temp), open approval-dom-dump.html and pin the marker (role/aria, Approve+Deny button pair, text) plus whether the card is in the main document, a shadow root, or an iframe. Remove dump_dom + button once the marker is pinned and 2.3 is built."
+        },
+        {
+          "id": "2.2",
+          "status": "done",
+          "title": "Settings + commands for the toggle (approval_sound, default true)",
+          "details": "Done 2026-11-29 (Ranger). Settings.approval_sound bool added to config.rs with serde default true; old settings.json files (zoom only) still parse. New module src-tauri/src/approval_sound.rs with set_approval_sound/get_approval_sound commands registered in main.rs; set persists to settings.json and updates the live flag via muse.eval. Init script wired via WebviewBuilder::initialization_script in main.rs setup(), baking in the saved setting. Sandbox cannot compile (no GTK3) — ASUS build is the real verification."
+        },
+        {
+          "id": "2.3",
+          "status": "pending",
+          "title": "Injector + watcher (init script, MutationObserver, combined matcher from 2.1)"
+        },
+        {
+          "id": "2.4",
+          "status": "done",
+          "title": "Web Audio beep + gesture unlock + test beep on toggle ON",
+          "details": "Done 2026-11-29 (Ranger). Two-tone Web Audio beep (880 Hz then 1320 Hz, ~150 ms each, gain 0.2) built as window.__MUSE_ALERT.beep() in the init script (approval_sound.rs). AudioContext resumed on first pointerdown/keydown and again at detection via resume().then(play); console.warn and stay silent (never throw) if still suspended. Turning the toggle ON plays one test beep via set_approval_sound. JS syntax verified with node --check; ASUS build is the real verification."
+        },
+        {
+          "id": "2.5",
+          "status": "done",
+          "title": "Header toggle UI next to zoom controls",
+          "details": "Done 2026-11-29 (Ranger). 'Sound: on/off' toggle button added to the header next to zoom controls (src/index.html), wired in src/app.js (get_approval_sound on load, set_approval_sound on click, label stays in sync), styled in src/styles.css to match the header. JS syntax verified with node --check; ASUS build is the real verification."
+        },
+        {
+          "id": "2.6",
+          "status": "pending",
+          "title": "ASUS verification (John's steps): real approval beep, toggle off silence, test beep, no false positives, persists across restart"
+        },
+        {
+          "id": "2.7",
+          "status": "pending",
+          "title": "FOLLOW-UP (not v1): native sound fallback (rodio + bundled wav) — only if 2.6 shows Web Audio unreliable"
+        }
+      ]
+    },
+    {
       "id": 3,
       "title": "Fix merge-mangled crew_parse.rs on main (unclosed delimiter, crate cannot compile)",
       "description": "src-tauri/src/crew_parse.rs on origin/main (2d87670) does not parse — 'unclosed delimiter' — so the crate cannot compile and no ASUS build (cargo tauri dev / build) works from main. Cause: the merge d0afaea (Merge branch 'main' into ranger-crew-feed-json, Nov 28) mangled the file. Fix: restore the clean 0ec0ea2 version (PR #14's feed-based parser).",

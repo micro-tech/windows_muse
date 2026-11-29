@@ -16,6 +16,13 @@
       <button id="zoom-reset" title="Reset to 100%">100%</button>
       <span id="zoom-label">100%</span>
     </div>
+    <div id="sound-controls">
+      <button id="sound-toggle" title="Approval sound alert — beeps when an approval card appears">Sound: on</button>
+      <!-- TEMPORARY (task 2.1): captures the muse.ai page DOM so the
+           approval-card marker can be pinned. Remove once 2.1 is done
+           and the watcher (2.3) is built. -->
+      <button id="dump-dom" class="temp" title="TEMPORARY: save the muse.ai page HTML to approval-dom-dump.html (task 2.1)">Dump DOM (temp)</button>
+    </div>
     <div id="hub-status" title="Chat hub watcher status">
       <span id="hub-dot" class="dot off"></span>
       <span id="hub-text">hub: not configured</span>
