@@ -149,6 +149,43 @@
     setZoom(currentZoom());
   });
 
+  // --- Approval sound toggle (beeps when an approval card appears). ---
+  // Mirrors the zoom wiring: get_approval_sound on load for the initial
+  // state, set_approval_sound on click. Turning it ON plays one test beep
+  // (Rust-side) so the audio path can be verified without a real approval.
+  var soundToggle = document.getElementById("sound-toggle");
+  var soundEnabled = true;
+
+  function applySound(enabled) {
+    soundEnabled = enabled;
+    soundToggle.textContent = enabled ? "Sound: on" : "Sound: off";
+  }
+
+  soundToggle.addEventListener("click", function () {
+    if (!invoke) return;
+    invoke("set_approval_sound", { enabled: !soundEnabled })
+      .then(applySound)
+      .catch(function (err) {
+        console.error("set_approval_sound failed:", err);
+      });
+  });
+
+  // --- TEMPORARY (task 2.1): dump the muse.ai page DOM. ---
+  // Captures the live page HTML to approval-dom-dump.html in the app
+  // config dir, so the approval-card marker can be pinned. Remove once
+  // 2.1 is done and the watcher (2.3) is built.
+  document.getElementById("dump-dom").addEventListener("click", function () {
+    if (!invoke) return;
+    appendLine("Dumping muse.ai DOM…", "line-stdout");
+    invoke("dump_dom")
+      .then(function (path) {
+        appendLine("DOM saved to " + path, "line-stdout");
+      })
+      .catch(function (err) {
+        appendLine("dump_dom failed: " + err, "line-stderr");
+      });
+  });
+
   // --- Hub status. ---
   function renderHubStatus(status) {
     var dot = document.getElementById("hub-dot");
@@ -263,6 +300,7 @@
     loadAgents();
     refreshFeedStatus();
     invoke("get_zoom").then(applyZoom).catch(function () {});
+    invoke("get_approval_sound").then(applySound).catch(function () {});
     refreshHubStatus();
     setInterval(refreshHubStatus, 10000);
     // Measure the muse view area once the layout settles, then on every

@@ -39,6 +39,17 @@ body {
 #zoom-slider { width: 140px; }
 #zoom-label { min-width: 44px; text-align: right; color: #9cdcfe; }
 
+/* Approval-sound toggle, next to the zoom controls. */
+#sound-controls { display: flex; align-items: center; gap: 8px; }
+#sound-controls button {
+  background: #3c3c3c; color: #d4d4d4; border: 1px solid #555;
+  border-radius: 4px; padding: 4px 10px; cursor: pointer; font-size: 13px;
+}
+#sound-controls button:hover { background: #4a4a4a; }
+/* TEMPORARY (task 2.1): the DOM-dump button is visually distinct so it is
+   obviously a debug helper. Remove with the button once 2.1 is done. */
+#sound-controls button.temp { border-color: #ce9178; color: #ce9178; }
+
 #hub-status { display: flex; align-items: center; gap: 6px; font-size: 12px; color: #999; }
 .dot { width: 9px; height: 9px; border-radius: 50%; display: inline-block; }
 .dot.off { background: #f48771; }

@@ -9,8 +9,9 @@
 //!   `https://chat.micro-tech.xyz/crew-status.json`). John fills this in
 //!   on-machine; the repo ships only `config.example.toml` with a
 //!   placeholder. Never commit a real token.
-//! - `settings.json` — UI preferences (currently just the WebView zoom level).
-//!   The app reads and writes this itself; no secrets in it.
+//! - `settings.json` — UI preferences (WebView zoom level and the
+//!   approval-sound toggle). The app reads and writes this itself; no
+//!   secrets in it.
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -86,15 +87,27 @@ pub struct Settings {
     /// WebView zoom factor for the muse.ai view (1.0 = 100%).
     #[serde(default = "default_zoom")]
     pub zoom: f64,
+    /// Whether the approval-card sound alert is on. Default true.
+    /// `serde(default)` so settings.json files saved before this key
+    /// existed (zoom only) still parse, defaulting to sound on.
+    #[serde(default = "default_approval_sound")]
+    pub approval_sound: bool,
 }
 
 fn default_zoom() -> f64 {
     1.0
 }
 
+fn default_approval_sound() -> bool {
+    true
+}
+
 impl Default for Settings {
     fn default() -> Self {
-        Self { zoom: 1.0 }
+        Self {
+            zoom: 1.0,
+            approval_sound: true,
+        }
     }
 }
 
@@ -171,7 +184,8 @@ pub fn load_crew_feed_url() -> String {
     }
 }
 
-/// Load UI settings, defaulting to zoom 1.0 when the file is missing or bad.
+/// Load UI settings, defaulting to zoom 1.0 and approval sound on when
+/// the file is missing or bad (or when it predates the approval_sound key).
 pub fn load_settings() -> Settings {
     let Some(path) = app_config_dir().map(|d| d.join("settings.json")) else {
         return Settings::default();
