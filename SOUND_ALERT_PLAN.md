@@ -129,9 +129,12 @@ not compile here. ASUS build is the only real verification (see 2.6).
 
 Trigger a real approval in the app (e.g. ask Cobble jr to create a PR or send
 an email — anything that shows an approval card), then capture the card's DOM.
-Use a temporary `dump_dom` Tauri command (`muse.eval` returning
-`document.documentElement.outerHTML`, written to a file) or devtools under
-`cargo tauri dev`. Record in this plan (or a note): the stable marker chosen
+Use the temporary `dump_dom` Tauri command: it fires a one-way `muse.eval`
+of `window.__MUSE_ALERT.dumpDom()`, and the page downloads the DOM as
+`approval-dom-dump.html` to the Downloads folder (no return path exists
+from the page to Rust — both `eval_with_callback` and the events response
+timed out on the ASUS — so the page saves the file itself). Open the file
+from Downloads and record in this plan (or a note): the stable marker chosen
 from §2 (role/aria, Approve+Deny button pair, text), AND whether the card
 lives in the main document, a shadow root, or an iframe. If it is in a
 cross-origin iframe, STOP and report — the init-script approach cannot see

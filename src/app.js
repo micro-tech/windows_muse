@@ -171,15 +171,17 @@
   });
 
   // --- TEMPORARY (task 2.1): dump the muse.ai page DOM. ---
-  // Captures the live page HTML to approval-dom-dump.html in the app
-  // config dir, so the approval-card marker can be pinned. Remove once
-  // 2.1 is done and the watcher (2.3) is built.
+  // Triggers a browser download of the live page HTML as
+  // approval-dom-dump.html in the Downloads folder, so the
+  // approval-card marker can be pinned. Remove once 2.1 is done and the
+  // watcher (2.3) is built. The command returns a message telling John
+  // where to look; print it verbatim.
   document.getElementById("dump-dom").addEventListener("click", function () {
     if (!invoke) return;
     appendLine("Dumping muse.ai DOM…", "line-stdout");
     invoke("dump_dom")
-      .then(function (path) {
-        appendLine("DOM saved to " + path, "line-stdout");
+      .then(function (message) {
+        appendLine(message, "line-stdout");
       })
       .catch(function (err) {
         appendLine("dump_dom failed: " + err, "line-stderr");
