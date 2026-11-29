@@ -21,6 +21,33 @@
           "title": "Create .zed/task_list.json and file this as task 1"
         }
       ]
+    },
+    {
+      "id": 3,
+      "title": "Fix merge-mangled crew_parse.rs on main (unclosed delimiter, crate cannot compile)",
+      "description": "src-tauri/src/crew_parse.rs on origin/main (2d87670) does not parse — 'unclosed delimiter' — so the crate cannot compile and no ASUS build (cargo tauri dev / build) works from main. Cause: the merge d0afaea (Merge branch 'main' into ranger-crew-feed-json, Nov 28) mangled the file. Fix: restore the clean 0ec0ea2 version (PR #14's feed-based parser).",
+      "status": "done",
+      "dependencies": [],
+      "priority": "high",
+      "details": "Diagnosis (verified by diff + rustc): the merge d0afaea mixed the old 7-name hub-based roster (main side 932f33a, 373 lines, no JsonParser) with the new feed-based JSON parser (0ec0ea2, 810 lines). The merged file (781 lines) dropped 'Sentry 1' from ROSTER, deleted the JsonParser::string() method, spliced main-side match_crew_name test fns into the middle of the JsonParser impl, and left match_crew_name_with_ambiguous_prefix_returns_none unclosed — rustc reports 'unclosed delimiter' at line 781 (impl JsonParser at 334, unclosed test fn at 462). The file also references match_crew_name / build_crew_update in tests, functions that do not exist in the file.\n\nWhy a restore loses nothing: the main-side match_crew_name / build_crew_update functions were already replaced by PR #14 and are not referenced by any live code — crew.rs on main imports only the feed API (feed_rows, parse_crew_feed, Feed, FeedRow, ROSTER), identical at 0ec0ea2 and on main. git log on origin/main shows no commit after 0ec0ea2 touched crew_parse.rs except the merge d0afaea itself. crew.rs on main is unaffected (its diff vs 0ec0ea2 is doc-comment only, 23 lines, and it parses).\n\nFix: restored src-tauri/src/crew_parse.rs byte-identical to 0ec0ea2 (diff vs 0ec0ea2 is empty). Branch ranger-crew-parse-fix off origin/main (2d87670), commit f2eedcf, pushed. 1 file, +90/-61.\n\nVerification: rustc --edition 2021 --emit=metadata parses clean (only the expected E0601 'main function not found' for a standalone module file — no syntax errors); rustfmt --check clean (exit 0). ROSTER has 'Sentry 1' back; JsonParser::string() present. Full cargo check not possible in the sandbox (no GTK3); the ASUS build is the real end-to-end verification.\n\nUNBLOCKS TASK 2: the crew_parse.rs blocker for the sound alert is fixed by this task. The sound-alert branch ranger-approval-sound is based on the broken main (2d87670) and will need a rebase onto the fixed main AFTER this fix PR merges — do NOT rebase it yet. (Note: task 2 lives only on the ranger-approval-sound branch, not on main, so its details could not be edited from this branch; the unblock/rebase note is recorded here in task 3.)",
+      "testStrategy": "rustc --edition 2021 --emit=metadata on the single file parses clean (E0601 no-main only, expected for a module file); rustfmt --check clean. Full verification is the ASUS build (cargo tauri dev) from the fixed main — it previously failed on crew_parse.rs before reaching any other code.",
+      "subtasks": [
+        {
+          "id": "3.1",
+          "status": "done",
+          "title": "Verify diagnosis: diff 0ec0ea2 vs origin/main, confirm no legitimate post-0ec0ea2 changes to preserve"
+        },
+        {
+          "id": "3.2",
+          "status": "done",
+          "title": "Restore crew_parse.rs byte-identical to 0ec0ea2 on branch ranger-crew-parse-fix, commit f2eedcf, push"
+        },
+        {
+          "id": "3.3",
+          "status": "done",
+          "title": "Verify parse (rustc --emit=metadata) and rustfmt --check clean; file task 3"
+        }
+      ]
     }
   ]
 }
