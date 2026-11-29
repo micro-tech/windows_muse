@@ -159,7 +159,6 @@ fn main() {
             get_zoom,
             approval_sound::set_approval_sound,
             approval_sound::get_approval_sound,
-            approval_sound::dump_dom,
             run_terminal_command,
             get_hub_status,
         ])

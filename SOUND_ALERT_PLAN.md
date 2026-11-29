@@ -15,13 +15,10 @@ to file there. Nothing was built. The sandbox cannot compile this Tauri app
 (no GTK3), so no sandbox verification is possible; ASUS is the only real
 verification (see §6).
 
-**Important: the detection marker is NOT pinned yet.** The approval card is
-part of the Muse web UI, which we do not control, and the sandbox could not
-observe it: there is no live-browser access from here, and fetching
-https://muse.ai was blocked (`control_plane_destination_blocked`) — and even
-a successful fetch would only show the static SPA shell, not a card that only
-renders during a live approval. Task 2.1 (live observation on the ASUS) MUST
-complete before the watcher is written. Do not guess a class name or selector.
+**Update 2026-11-29:** 2.1 is done — the marker is pinned (see §2.1) and
+2.3 (the watcher) is built. The sandbox cannot compile this Tauri app
+(no GTK3), so no sandbox verification is possible; ASUS is the only real
+verification (see §6).
 
 ## 1. Architecture (v1)
 
@@ -127,19 +124,22 @@ not compile here. ASUS build is the only real verification (see 2.6).
 
 ### 2.1 — Observe the live approval card DOM on the ASUS and pin the marker
 
-Trigger a real approval in the app (e.g. ask Cobble jr to create a PR or send
-an email — anything that shows an approval card), then capture the card's DOM.
-Use the temporary `dump_dom` Tauri command: it fires a one-way `muse.eval`
-of `window.__MUSE_ALERT.dumpDom()`, and the page downloads the DOM as
-`approval-dom-dump.html` to the Downloads folder (no return path exists
-from the page to Rust — both `eval_with_callback` and the events response
-timed out on the ASUS — so the page saves the file itself). Open the file
-from Downloads and record in this plan (or a note): the stable marker chosen
-from §2 (role/aria, Approve+Deny button pair, text), AND whether the card
-lives in the main document, a shadow root, or an iframe. If it is in a
-cross-origin iframe, STOP and report — the init-script approach cannot see
-it. Done when the marker is written down and the matcher design in §2 is
-confirmed against the real DOM. (No code in this subtask.)
+DONE 2026-11-29. John triggered a real Gmail-send approval, clicked Dump
+DOM, and emailed the capture; analysis at
+`~/workspace/muse-mail/approval-dom-analysis.md`. The usable capture
+(`approval-dom-dump-1.html`, 542,224 bytes) has the live card; the first
+dump had no card (taken after it was approved/expired).
+
+Marker pinned: `[data-testid="hatch-inline-approval-card"]` (exactly 1
+occurrence, unique to the card). Fallback / earlier signal:
+`[data-hatch-composer-approval-stack]` (the wrapper). Card title:
+"Allow Cobble jr to send this email in Gmail?"; buttons: Send (primary,
+`data-hatch-approval-primary-action="true"`), "Always allow for this
+recipient", "Don't send". The card is in the main document (plain data
+attributes, no shadow DOM, no iframe). Do NOT key on "Needs approval"
+alone — it appears in 6 places (sidebar/header/avatar). The temporary
+`dump_dom` helper is removed now that the marker is pinned and the
+watcher (2.3) is built.
 
 ### 2.2 — Settings + commands for the toggle
 
@@ -153,13 +153,17 @@ the WebView updates without a reload.
 
 ### 2.3 — Injector + watcher
 
-In `approval_sound.rs`, build the init script (MutationObserver, combined
-matcher from the 2.1 marker, dedupe per card instance, ~2 s cooldown) and
-wire `with_initialization_script` into the child `WebviewBuilder` in
-`main.rs` `setup()`, baking the current setting into
-`window.__MUSE_ALERT.enabled`. Depends on 2.1. Done when: the script is
-installed on every load of the muse.ai WebView and the observer is running
-(verified by the 2.6 ASUS steps, not by sandbox checks).
+DONE 2026-11-29 (Ranger). The init script in `approval_sound.rs` now
+installs a MutationObserver on `document.body` (childList, subtree) that
+matches the pinned marker `[data-testid="hatch-inline-approval-card"]`,
+with `[data-hatch-composer-approval-stack]` as a fallback that only
+counts when it contains a decision button
+(`[data-hatch-approval-primary-action="true"]`), so an empty wrapper
+never beeps. Dedupe per card instance (WeakSet, re-armed on removal),
+~2 s cooldown between beeps, and an initial scan in case the card is
+already present. The observer calls the existing `beep()`, which no-ops
+when the toggle is off. The temporary `dump_dom` helper is removed.
+Verified by the 2.6 ASUS steps, not by sandbox checks.
 
 ### 2.4 — Web Audio beep + gesture unlock + test beep
 

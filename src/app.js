@@ -170,24 +170,6 @@
       });
   });
 
-  // --- TEMPORARY (task 2.1): dump the muse.ai page DOM. ---
-  // Triggers a browser download of the live page HTML as
-  // approval-dom-dump.html in the Downloads folder, so the
-  // approval-card marker can be pinned. Remove once 2.1 is done and the
-  // watcher (2.3) is built. The command returns a message telling John
-  // where to look; print it verbatim.
-  document.getElementById("dump-dom").addEventListener("click", function () {
-    if (!invoke) return;
-    appendLine("Dumping muse.ai DOM…", "line-stdout");
-    invoke("dump_dom")
-      .then(function (message) {
-        appendLine(message, "line-stdout");
-      })
-      .catch(function (err) {
-        appendLine("dump_dom failed: " + err, "line-stderr");
-      });
-  });
-
   // --- Hub status. ---
   function renderHubStatus(status) {
     var dot = document.getElementById("hub-dot");
