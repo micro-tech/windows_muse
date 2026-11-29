@@ -17,7 +17,7 @@
 //! page DOM so the detection marker can be pinned. Remove it (and its
 //! header button) once 2.1 is done and the watcher (2.3) is built.
 
-use config::{app_config_dir, load_settings, save_settings};
+use crate::config::{app_config_dir, load_settings, save_settings};
 use tauri::Manager;
 
 /// Build the initialization script for the muse.ai child WebView.
