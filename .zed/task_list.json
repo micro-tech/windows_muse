@@ -104,7 +104,7 @@
       "id": 4,
       "title": "Installer: prompt for hub token + agent name so each install runs its own terminal",
       "description": "John wants to send the installer to his brother Jeff so Jeff's app can reach the chat hub (chat rooms + crew dashboard). The installer must ask for the hub token at install time ('custom key insert') AND write the install's agent name into config.toml, so each install runs its own terminal addressed by its own name. Today the installer never writes a real token (README step 4 is a manual config edit), and agent_name is commented out in the template so every fresh install defaults to agent_name 'john' with allowed_senders cobble-jr/john — two installs would both answer to 'john', and plain (unaddressed) `!` commands from cobble-jr/john would run on Jeff's PC too.",
-      "status": "pending",
+      "status": "in_progress",
       "dependencies": [],
       "priority": "medium",
       "details": "Installer flow (installer/src/main.rs, verified by reading): main() ~545-624 parses --silent/-s, --uninstall, --force/-f, --from PATH, then require_windows(), resolve_app_exe() BEFORE prompting (fail fast), show_welcome(), then silent -> InstallOptions::default() else gather_options() + confirm_install(), then install(). gather_options() ~345-372 prompts in order: 'Install to' (dir) -> 'Create a Desktop shortcut?' -> 'Create a Start Menu entry?'. confirm_install() ~374-390 prints the summary + 'Proceed with installation?'. install() ~392-493 copies the exe + installer, writes config via load_config_template() ~146-153 (file next to installer wins, else EMBEDDED_CONFIG_TEMPLATE include_str!('../../config.example.toml')) + ensure_config() ~155-166, which writes ONLY when config.toml does not exist (existing config kept verbatim, KeptExisting), then shortcuts + HKCU uninstaller registration, then closing messages including the manual token line.\n\nNew prompts slot into gather_options() after the Start Menu prompt: Hub token (masked input via dialoguer Password; blank allowed) + Agent name (default 'john'). Thread both through InstallOptions as new fields; show them in the confirm_install summary with the token masked (never print a token value). Apply as substitutions on the LOADED template string on the Created path only; a KeptExisting config is never touched even when a token/name was supplied.\n\nTemplate facts (config.example.toml, config.rs): hub_token = 'PASTE_YOUR_HUB_TOKEN_HERE' is active; agent_name is COMMENTED OUT ('# agent_name = \"john\"'), so it defaults to 'john' (config.rs:38,50 default_agent_name). The installer must write agent_name explicitly (uncomment-and-set or append a line). Substitution must operate on the loaded template string, never the embedded const — test embedded_template_has_placeholder_token_and_hub_url asserts the embedded copy keeps the placeholder and must stay green. load_hub_config (config.rs:141-156) returns None on a blank/placeholder token, so the hub watcher stays disabled and the UI says 'hub: not configured'; the crew pane is unaffected (public feed, load_crew_feed_url falls back to the default), so a blank token at install still leaves Jeff with the crew dashboard.\n\nAddressing semantics (src-tauri/src/hub.rs, verified): sender gate at :130 (sender must be in allowed_senders or the message is ignored); `to` gate at :145-150 (a structured `!` JSON whose `to` differs from config.agent_name is ignored entirely — no run, no reply). Plain `!` commands (non-JSON) and broadcasts (no `to`) run on EVERY install whose sender gate passes — agent_name isolates ADDRESSED commands only. Safe default for a non-John install: agent_name != 'john' -> allowed_senders = [] unless the user explicitly opts in via a confirm prompt (default NO); 'john' keeps ['cobble-jr', 'john']. With empty allowed_senders no remote commands run at all. The hub stamps the sender from the token (config.example.toml comment), so Jeff's app identifies as 'jeff'.\n\nToken provenance: the token must be Jeff's own, minted on the KVM (token add jeff, with --config so it lands in /var/lib/chat-hub/hub.db), separately revocable; John hands it to Jeff directly, never through chat. The installer never ships or embeds a real token (same rule as today). Uninstall leaves config.toml alone (existing behavior); changing the token on an existing install stays a manual config edit (a future --reconfigure flag is out of scope).",
@@ -112,49 +112,49 @@
       "subtasks": [
         {
           "id": "4.1",
-          "status": "pending",
+          "status": "done",
           "title": "Token + agent-name prompts in gather_options (after Start Menu prompt), masked token, blank allowed",
           "details": "Add 'Hub token' (dialoguer Password, masked; blank = keep the placeholder) and 'Agent name' (default 'john') prompts to gather_options() (installer/src/main.rs ~345-372), after the Start Menu prompt. Thread both through InstallOptions as new fields. Show them in the confirm_install() summary (~374-390) with the token masked — never print a token value. Reject an agent_name containing whitespace, quotes, or other TOML-breaking characters at prompt time (re-prompt with a clear error)."
         },
         {
           "id": "4.2",
-          "status": "pending",
+          "status": "done",
           "title": "--hub-token / --agent-name flags for silent mode",
           "details": "Add --hub-token <TOKEN> and --agent-name <NAME> clap args (main() ~545-624). Silent mode skips all prompts; with the flags it uses their values, without them it keeps the placeholder token and agent_name 'john' (current silent behavior, unchanged). --hub-token with a malformed value fails fast with a clear error instead of installing with a bad token."
         },
         {
           "id": "4.3",
-          "status": "pending",
+          "status": "done",
           "title": "Config-write rules: substitutions on fresh config only, never overwrite, blank keeps placeholder",
           "details": "In install() (~392-493), apply the token/name substitutions to the loaded template string (from load_config_template) before ensure_config, ONLY on the Created path: replace hub_token = 'PASTE_YOUR_HUB_TOKEN_HERE' with the supplied token when non-blank (blank keeps the placeholder); write agent_name explicitly (uncomment-and-set the template line or append agent_name = '...'). A KeptExisting config must be byte-identical afterwards even when a token/name was supplied via prompt or flag. Never mutate the embedded EMBEDDED_CONFIG_TEMPLATE const."
         },
         {
           "id": "4.4",
-          "status": "pending",
+          "status": "done",
           "title": "allowed_senders safe default for non-John installs",
           "details": "When the install's agent_name is not 'john', write allowed_senders = [] into the fresh config unless the user explicitly opts in via a confirm prompt (default NO, prompt text must say remote terminal commands from cobble-jr/john would run on this PC). When agent_name is 'john', keep the template default ['cobble-jr', 'john']. Rationale (hub.rs:130,145-150): agent_name only filters ADDRESSED `!` commands; plain `!` commands run on every install whose sender gate passes, so the template defaults would let cobble-jr/john run commands on Jeff's PC. With empty allowed_senders no remote commands run at all."
         },
         {
           "id": "4.5",
-          "status": "pending",
+          "status": "done",
           "title": "Token validation: client-side 64-hex format check; live check deferred to first app launch",
           "details": "The installer has NO HTTP client (installer/Cargo.toml deps: anyhow, clap, dirs, dialoguer, console, winreg only; the file comment says no network work deliberately), and the app has no standalone 'verify token' call — its lightest existing check is poll_room's GET {hub_url}/api/messages?room=command&limit=50 with bearer auth (src-tauri/src/hub.rs:196-215). So v1 validates client-side only: the pasted/flag token must be 64 hex chars (hub tokens are 64 hex); on mismatch, reject with a clear error and re-prompt (interactive) or fail fast (flags/silent). Live confirmation is the app's first launch — the watcher surfaces a bad token as a hub-status error ('hub GET returned 401'). Optional follow-up (NOT v1): add a blocking HTTP dep (ureq) for a live GET /api/rooms check in the installer."
         },
         {
           "id": "4.6",
-          "status": "pending",
+          "status": "done",
           "title": "Tests: token/name substitution, never-overwrite, blank placeholder, allowed_senders default, flags",
           "details": "New tests in installer/src/main.rs tests module (same scratch-dir pattern as the existing tests): token substituted into a fresh config only; existing config with a real token byte-identical after an install call with a different token supplied; blank token keeps the placeholder; agent_name written explicitly and defaults to 'john' when blank; allowed_senders = [] for agent_name 'jeff' and ['cobble-jr','john'] for 'john'; --hub-token/--agent-name flag parsing incl. malformed-token rejection. All 16 existing tests stay green, especially ensure_config_never_overwrites_existing_token and embedded_template_has_placeholder_token_and_hub_url."
         },
         {
           "id": "4.7",
-          "status": "pending",
+          "status": "done",
           "title": "Error checking: bad token, bad name, missing exe, write failures",
           "details": "Malformed token (not 64 hex) and agent_name with TOML-breaking characters are rejected at the prompt/flag with a clear message, never written. Missing app exe still fails before any prompting (existing resolve_app_exe fail-fast, main() ~598-604). Config write failures surface as errors (existing anyhow Context on ensure_config), not silent success. A token that passes the format check but is rejected by the hub must surface on first app launch via the existing hub-status error — do not fake a success message at install time."
         },
         {
           "id": "4.8",
-          "status": "pending",
+          "status": "done",
           "title": "Docs: README install steps updated (prompt replaces manual step 4, manual edit stays as fallback)",
           "details": "Update README.md Installing section: step 4 becomes the installer prompts (paste the hub token, confirm the agent name); document the --hub-token / --agent-name flags, the blank-token case (hub off, crew pane still works), the Jeff flow (John mints a token for Jeff on the KVM, hands it to Jeff directly, Jeff pastes it at install), and that a token change on an existing install is still a manual config.toml edit. Keep the 'installer never writes a real token' rule accurate: it now writes a USER-SUPPLIED token, never a baked-in one."
         },
