@@ -18,9 +18,9 @@
 //! Windows.
 
 use anyhow::{Context, Result};
-use clap::{Arg, Command};
+use clap::{Arg, ArgMatches, Command};
 use console::{style, Emoji};
-use dialoguer::{theme::ColorfulTheme, Confirm, Input};
+use dialoguer::{theme::ColorfulTheme, Confirm, Input, Password};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -50,6 +50,74 @@ const SHORTCUT_NAME: &str = "Muse for Windows.lnk";
 const UNINSTALL_SUBKEY: &str =
     r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\Muse for Windows";
 const HUB_TOKEN_PLACEHOLDER: &str = "PASTE_YOUR_HUB_TOKEN_HERE";
+
+/// A hub token is 64 hex characters (what `token add` mints). Blank is
+/// "not provided" — it is handled by the caller (keep the placeholder),
+/// never by this check.
+fn is_valid_hub_token(token: &str) -> bool {
+    token.len() == 64 && token.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+/// Agent names go into `config.toml` as a TOML string and double as the
+/// `to` address for hub commands, so they may only contain letters,
+/// digits, `-` and `_` — no whitespace, quotes, or other TOML-breaking
+/// characters.
+fn is_valid_agent_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+/// Apply the installer's hub-token / agent-name choices to a loaded config
+/// template. The result is only ever written on the Created path
+/// (`ensure_config` keeps an existing file untouched), so a KeptExisting
+/// install discards this string entirely.
+///
+/// - `token`: empty = keep the placeholder (`PASTE_YOUR_HUB_TOKEN_HERE`),
+///   so the hub stays unconfigured until the user fills it in.
+/// - `agent_name`: always written explicitly (the template has it
+///   commented out, which would otherwise default every install to
+///   "john").
+/// - `allow_remote_commands`: only relevant when `agent_name` is not
+///   "john". When false, a non-john install gets `allowed_senders = []`
+///   — agent_name only filters ADDRESSED `!` commands, so the template
+///   default would otherwise let cobble-jr/john run plain commands on
+///   this PC. "john" keeps the template default.
+fn apply_config_substitutions(
+    template: &str,
+    token: &str,
+    agent_name: &str,
+    allow_remote_commands: bool,
+) -> String {
+    let mut out = String::with_capacity(template.len());
+    for line in template.lines() {
+        let trimmed = line.trim_start();
+        let is_comment = trimmed.starts_with('#');
+        let uncommented = if is_comment {
+            trimmed[1..].trim_start()
+        } else {
+            trimmed
+        };
+        let key = uncommented.split('=').next().unwrap_or("").trim();
+        match key {
+            "hub_token" if !is_comment && !token.is_empty() => {
+                out.push_str(&format!("hub_token = \"{token}\"\n"));
+            }
+            "agent_name" => {
+                out.push_str(&format!("agent_name = \"{agent_name}\"\n"));
+            }
+            "allowed_senders" if !is_comment && agent_name != "john" && !allow_remote_commands => {
+                out.push_str("allowed_senders = []\n");
+            }
+            _ => {
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
+    }
+    out
+}
 
 /// The repo's `config.example.toml`, baked into the installer at build time.
 /// A `config.example.toml` sitting next to the installer binary at runtime
@@ -306,6 +374,16 @@ struct InstallOptions {
     install_dir: PathBuf,
     desktop_shortcut: bool,
     start_menu: bool,
+    /// Hub token supplied at install time; empty = keep the placeholder.
+    /// Never printed anywhere.
+    hub_token: String,
+    /// This install's hub agent name (`to` address). Written explicitly
+    /// into a fresh config; default "john".
+    agent_name: String,
+    /// Opt-in (interactive only, default false): allow remote terminal
+    /// commands on this PC. Only meaningful when `agent_name` is not
+    /// "john" — "john" keeps the template's allowed_senders default.
+    allow_remote_commands: bool,
 }
 
 impl Default for InstallOptions {
@@ -314,6 +392,9 @@ impl Default for InstallOptions {
             install_dir: default_install_dir(),
             desktop_shortcut: true,
             start_menu: true,
+            hub_token: String::new(),
+            agent_name: "john".to_string(),
+            allow_remote_commands: false,
         }
     }
 }
@@ -367,6 +448,51 @@ fn gather_options() -> Result<InstallOptions> {
         .default(true)
         .interact()?;
 
+    // Hub token: masked input, blank allowed (keeps the placeholder, so
+    // the hub stays unconfigured until the user fills it in). A malformed
+    // token is rejected with a clear error and re-prompted — never written.
+    loop {
+        let token: String = Password::with_theme(&ColorfulTheme::default())
+            .with_prompt("Hub token (paste your hub token, or leave blank)")
+            .allow_empty_password(true)
+            .interact()?;
+        let token = token.trim().to_string();
+        if token.is_empty() || is_valid_hub_token(&token) {
+            options.hub_token = token;
+            break;
+        }
+        println!(
+            "  ⚠️  That doesn't look like a hub token — it must be 64 hex characters. Try again, or leave it blank."
+        );
+    }
+
+    // Agent name: this install's `to` address on the hub. Blank takes the
+    // default. Anything TOML-breaking is rejected and re-prompted.
+    loop {
+        let name: String = Input::with_theme(&ColorfulTheme::default())
+            .with_prompt("Agent name (this install's name on the chat hub)")
+            .default("john".to_string())
+            .interact_text()?;
+        let name = name.trim().to_string();
+        if is_valid_agent_name(&name) {
+            options.agent_name = name;
+            break;
+        }
+        println!(
+            "  ⚠️  Agent names use letters, digits, '-' or '_' only — no spaces or quotes. Try again."
+        );
+    }
+
+    // Remote commands: agent_name only filters ADDRESSED `!` commands, so
+    // a non-john install would otherwise run plain commands from
+    // cobble-jr/john too. Default NO; opt in explicitly.
+    if options.agent_name != "john" {
+        options.allow_remote_commands = Confirm::with_theme(&ColorfulTheme::default())
+            .with_prompt("Allow remote terminal commands on this PC? (cobble-jr and john could run commands here via the chat hub)")
+            .default(false)
+            .interact()?;
+    }
+
     println!();
     Ok(options)
 }
@@ -380,10 +506,32 @@ fn confirm_install(app_exe_src: &Path, options: &InstallOptions) -> Result<bool>
         yes_no(options.desktop_shortcut)
     );
     println!("  📋 Start Menu entry: {}", yes_no(options.start_menu));
+    println!("  👤 Agent name: {}", options.agent_name);
+    println!(
+        "  🔑 Hub token: {}",
+        if options.hub_token.is_empty() {
+            "not provided (placeholder kept)"
+        } else {
+            "provided (hidden)"
+        }
+    );
+    if options.agent_name != "john" {
+        println!(
+            "  🖥️  Remote terminal commands: {}",
+            yes_no(options.allow_remote_commands)
+        );
+    }
     println!(
         "  🔑 Config: {} (created only if missing — never overwritten)",
         config_dir().join(CONFIG_FILE).display()
     );
+    // A config that already exists is never touched, so a token/name given
+    // here would silently not apply — say so before the user confirms.
+    if config_dir().join(CONFIG_FILE).exists()
+        && (!options.hub_token.is_empty() || options.agent_name != "john")
+    {
+        println!("  ⚠️  A config already exists — the token/agent name above will NOT be applied. Edit config.toml by hand to change it.");
+    }
     println!();
 
     Confirm::with_theme(&ColorfulTheme::default())
@@ -397,18 +545,19 @@ fn install(app_exe_src: &Path, options: &InstallOptions, silent: bool, force: bo
     // Already installed? Interactive mode asks before overwriting; silent
     // and --force reinstall over the top.
     let existing = options.install_dir.join(APP_EXE);
-    if existing.exists() && !silent && !force {
-        if !Confirm::with_theme(&ColorfulTheme::default())
+    if existing.exists()
+        && !silent
+        && !force
+        && !Confirm::with_theme(&ColorfulTheme::default())
             .with_prompt(format!(
                 "{APP_NAME} is already installed at {}. Reinstall (overwrite)?",
                 options.install_dir.display()
             ))
             .default(true)
             .interact()?
-        {
-            println!("Installation cancelled.");
-            return Ok(());
-        }
+    {
+        println!("Installation cancelled.");
+        return Ok(());
     }
 
     println!("{}Installing {}...", TRUCK, APP_NAME);
@@ -430,18 +579,29 @@ fn install(app_exe_src: &Path, options: &InstallOptions, silent: bool, force: bo
         println!("  ✅ Installed {}", installer_dst.display());
     }
 
-    // Config — only if there isn't one already. The template keeps the
-    // placeholder token; a real token is the user's to fill in, never
-    // written by this installer.
+    // Config — only if there isn't one already. The token/name choices
+    // are applied to the template string first, but they only take effect
+    // on the Created path: an existing config is never touched, even when
+    // a token/name was supplied.
     let installer_dir = current_exe
         .parent()
         .map(|p| p.to_path_buf())
         .unwrap_or_else(|| PathBuf::from("."));
     let template = load_config_template(&installer_dir)?;
-    match ensure_config(&config_dir(), &template)? {
+    let config_text = apply_config_substitutions(
+        &template,
+        &options.hub_token,
+        &options.agent_name,
+        options.allow_remote_commands,
+    );
+    match ensure_config(&config_dir(), &config_text)? {
         ConfigOutcome::Created(path) => {
-            println!("  ✅ Created config template at {}", path.display());
-            println!("     Fill in your hub token there (replace {HUB_TOKEN_PLACEHOLDER}).");
+            println!("  ✅ Created config at {}", path.display());
+            if options.hub_token.is_empty() {
+                println!("     Fill in your hub token there (replace {HUB_TOKEN_PLACEHOLDER}).");
+            } else {
+                println!("     Hub token + agent name written (token hidden).");
+            }
         }
         ConfigOutcome::KeptExisting(path) => {
             println!("  ✅ Kept your existing config at {}", path.display());
@@ -489,10 +649,19 @@ fn install(app_exe_src: &Path, options: &InstallOptions, silent: bool, force: bo
     println!("{}Installed to: {}", SPARKLE, options.install_dir.display());
     println!("🚀 Launch it from the Desktop or Start Menu shortcut.");
     println!();
-    println!(
-        "🔑 Hub token: edit {} and replace {HUB_TOKEN_PLACEHOLDER} with your own hub token, then restart the app.",
-        config_dir().join(CONFIG_FILE).display()
-    );
+    // Never claim the hub is connected: a token that passes the format
+    // check can still be rejected by the hub, and that only surfaces on
+    // first app launch via the existing hub-status error.
+    if options.hub_token.is_empty() {
+        println!(
+            "🔑 Hub token: edit {} and replace {HUB_TOKEN_PLACEHOLDER} with your own hub token, then restart the app.",
+            config_dir().join(CONFIG_FILE).display()
+        );
+    } else {
+        println!(
+            "🔑 Hub token is set — the app connects to the hub on first launch (a wrong token shows as a hub-status error there)."
+        );
+    }
     println!(
         "🗑️  To uninstall: run `{} --uninstall`, or use Settings → Apps → {APP_NAME} → Uninstall.",
         installer_dst.display()
@@ -551,8 +720,10 @@ fn uninstall() -> Result<()> {
     Ok(())
 }
 
-fn main() -> Result<()> {
-    let matches = Command::new("muse-installer")
+/// The installer's command line. Kept separate from `main` so the flag
+/// parsing (and its validation) is unit-testable.
+fn build_cli() -> Command {
+    Command::new("muse-installer")
         .version(env!("CARGO_PKG_VERSION"))
         .about("Installs Muse for Windows (Tauri desktop app) — no admin required")
         .arg(
@@ -576,13 +747,54 @@ fn main() -> Result<()> {
                 .action(clap::ArgAction::SetTrue),
         )
         .arg(
+            Arg::new("hub-token")
+                .long("hub-token")
+                .value_name("TOKEN")
+                .help("Hub token to write into a fresh config (64 hex chars; silent mode only — interactive mode prompts instead)")
+                .action(clap::ArgAction::Set),
+        )
+        .arg(
+            Arg::new("agent-name")
+                .long("agent-name")
+                .value_name("NAME")
+                .help("Agent name for this install (letters, digits, '-' or '_'; default \"john\")")
+                .action(clap::ArgAction::Set),
+        )
+        .arg(
             Arg::new("from")
                 .long("from")
                 .value_name("PATH")
                 .help("Path to the muse-windows-app.exe to install (default: look next to this installer, then the repo's src-tauri/target/release)")
                 .action(clap::ArgAction::Set),
         )
-        .get_matches();
+}
+
+/// `--hub-token` value: empty when the flag is absent (keep the
+/// placeholder). A malformed value fails fast — never install with a bad
+/// token.
+fn hub_token_flag_value(matches: &ArgMatches) -> Result<String> {
+    match matches.get_one::<String>("hub-token") {
+        None => Ok(String::new()),
+        Some(token) if is_valid_hub_token(token) => Ok(token.clone()),
+        Some(_) => Err(anyhow::anyhow!(
+            "Invalid --hub-token: a hub token is 64 hex characters. Paste the token minted for this install, or leave the flag off to keep the placeholder."
+        )),
+    }
+}
+
+/// `--agent-name` value: "john" when the flag is absent.
+fn agent_name_flag_value(matches: &ArgMatches) -> Result<String> {
+    match matches.get_one::<String>("agent-name") {
+        None => Ok("john".to_string()),
+        Some(name) if is_valid_agent_name(name) => Ok(name.clone()),
+        Some(name) => Err(anyhow::anyhow!(
+            "Invalid --agent-name {name:?}: use letters, digits, '-' or '_' only, no spaces or quotes."
+        )),
+    }
+}
+
+fn main() -> Result<()> {
+    let matches = build_cli().get_matches();
 
     // Fail fast on non-Windows: every step below is Windows-only.
     require_windows()?;
@@ -590,6 +802,12 @@ fn main() -> Result<()> {
     if matches.get_flag("uninstall") {
         return uninstall();
     }
+
+    // Flag values are validated before any prompting or installing, so a
+    // bad flag fails fast instead of installing with a bad token/name.
+    // (The uninstall path above returns first: it never needs them.)
+    let flag_token = hub_token_flag_value(&matches)?;
+    let flag_agent_name = agent_name_flag_value(&matches)?;
 
     let silent = matches.get_flag("silent");
     let force = matches.get_flag("force");
@@ -609,7 +827,15 @@ fn main() -> Result<()> {
 
     let options = if silent {
         println!("Running silent installation with default options...");
-        InstallOptions::default()
+        // Flags supply the token/name; without them the silent defaults
+        // stand (placeholder token, agent_name "john"). A non-john name
+        // in silent mode keeps remote commands off — there is no silent
+        // opt-in.
+        InstallOptions {
+            hub_token: flag_token,
+            agent_name: flag_agent_name,
+            ..Default::default()
+        }
     } else {
         let options = gather_options()?;
         if !confirm_install(&app_exe_src, &options)? {
@@ -889,5 +1115,176 @@ mod tests {
         let via_dotdot = root.join("sub").join("..").join("a.exe");
         assert!(same_file(&a, &via_dotdot));
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A valid hub token for tests: 64 hex chars.
+    fn test_token() -> String {
+        "0123456789abcdef".repeat(4)
+    }
+
+    #[test]
+    fn hub_token_validation_accepts_64_hex_only() {
+        assert!(is_valid_hub_token(&test_token()));
+        assert!(is_valid_hub_token(&"ABCDEF0123456789".repeat(4)));
+        assert!(
+            !is_valid_hub_token(""),
+            "blank is 'not provided', not valid"
+        );
+        assert!(!is_valid_hub_token(&"a".repeat(63)), "63 chars");
+        assert!(!is_valid_hub_token(&"a".repeat(65)), "65 chars");
+        assert!(!is_valid_hub_token(&"g".repeat(64)), "g is not a hex digit");
+        assert!(
+            !is_valid_hub_token("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdeg"),
+            "non-hex tail"
+        );
+    }
+
+    #[test]
+    fn agent_name_validation() {
+        for good in ["john", "jeff", "jeff-2", "agent_1", "A"] {
+            assert!(is_valid_agent_name(good), "{good} should be valid");
+        }
+        for bad in ["", "jeff smith", "jeff\"x", "jeff/x", "jeff@x", "jeff.x"] {
+            assert!(!is_valid_agent_name(bad), "{bad:?} should be rejected");
+        }
+    }
+
+    #[test]
+    fn substitutions_write_token_and_name_and_lock_senders_for_non_john() {
+        let out =
+            apply_config_substitutions(EMBEDDED_CONFIG_TEMPLATE, &test_token(), "jeff", false);
+        assert!(
+            out.contains(&format!("hub_token = \"{}\"", test_token())),
+            "token written: {out}"
+        );
+        assert!(
+            !out.contains(HUB_TOKEN_PLACEHOLDER),
+            "placeholder gone: {out}"
+        );
+        assert!(
+            out.contains("agent_name = \"jeff\""),
+            "agent name written: {out}"
+        );
+        assert!(!out.contains("# agent_name"), "name uncommented: {out}");
+        assert!(
+            out.contains("allowed_senders = []"),
+            "non-john install locks remote commands: {out}"
+        );
+        assert!(
+            !out.contains("allowed_senders = [\"cobble-jr\", \"john\"]"),
+            "default senders removed: {out}"
+        );
+    }
+
+    #[test]
+    fn substitutions_keep_placeholder_and_senders_when_blank_and_john() {
+        let out = apply_config_substitutions(EMBEDDED_CONFIG_TEMPLATE, "", "john", false);
+        assert!(
+            out.contains(&format!("hub_token = \"{HUB_TOKEN_PLACEHOLDER}\"")),
+            "placeholder kept: {out}"
+        );
+        assert!(
+            out.contains("agent_name = \"john\""),
+            "agent name written explicitly even for the default: {out}"
+        );
+        assert!(
+            out.contains("allowed_senders = [\"cobble-jr\", \"john\"]"),
+            "john keeps the template senders: {out}"
+        );
+    }
+
+    #[test]
+    fn substitutions_keep_senders_for_john_with_token() {
+        let out =
+            apply_config_substitutions(EMBEDDED_CONFIG_TEMPLATE, &test_token(), "john", false);
+        assert!(
+            out.contains("allowed_senders = [\"cobble-jr\", \"john\"]"),
+            "john keeps senders even with a token: {out}"
+        );
+    }
+
+    #[test]
+    fn substitutions_allow_remote_opt_in_keeps_senders_for_non_john() {
+        let out = apply_config_substitutions(EMBEDDED_CONFIG_TEMPLATE, &test_token(), "jeff", true);
+        assert!(
+            out.contains("allowed_senders = [\"cobble-jr\", \"john\"]"),
+            "explicit opt-in keeps senders: {out}"
+        );
+        assert!(
+            out.contains("agent_name = \"jeff\""),
+            "name still written: {out}"
+        );
+    }
+
+    #[test]
+    fn substitutions_replace_an_active_agent_name_line() {
+        let template = "hub_url = \"https://chat.micro-tech.xyz\"\nagent_name = \"alice\"\n";
+        let out = apply_config_substitutions(template, "", "jeff", false);
+        assert!(out.contains("agent_name = \"jeff\""), "replaced: {out}");
+        assert!(!out.contains("alice"), "old name gone: {out}");
+    }
+
+    #[test]
+    fn substitutions_never_touch_existing_config() {
+        let root = scratch_dir("sub-never-touch");
+        let cfg = root.join("config");
+        fs::create_dir_all(&cfg).unwrap();
+        let path = cfg.join(CONFIG_FILE);
+        let existing = "hub_token = \"REAL-TOKEN-DO-NOT-TOUCH\"\nagent_name = \"john\"\n";
+        fs::write(&path, existing).unwrap();
+        // The substitution produces a different string (a new token + name),
+        // but ensure_config must still keep the existing file byte-identical.
+        let substituted =
+            apply_config_substitutions(EMBEDDED_CONFIG_TEMPLATE, &test_token(), "jeff", false);
+        assert_ne!(substituted, existing);
+        let outcome = ensure_config(&cfg, &substituted).unwrap();
+        assert!(matches!(outcome, ConfigOutcome::KeptExisting(_)));
+        assert_eq!(fs::read_to_string(&path).unwrap(), existing);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn flag_parsing_accepts_token_and_name() {
+        let matches = build_cli()
+            .try_get_matches_from([
+                "muse-installer",
+                "--hub-token",
+                &test_token(),
+                "--agent-name",
+                "jeff",
+            ])
+            .unwrap();
+        assert_eq!(hub_token_flag_value(&matches).unwrap(), test_token());
+        assert_eq!(agent_name_flag_value(&matches).unwrap(), "jeff");
+    }
+
+    #[test]
+    fn flag_parsing_defaults_without_flags() {
+        let matches = build_cli()
+            .try_get_matches_from(["muse-installer"])
+            .unwrap();
+        assert_eq!(hub_token_flag_value(&matches).unwrap(), "");
+        assert_eq!(agent_name_flag_value(&matches).unwrap(), "john");
+    }
+
+    #[test]
+    fn flag_parsing_rejects_malformed_token() {
+        let matches = build_cli()
+            .try_get_matches_from(["muse-installer", "--hub-token", "not-a-token"])
+            .unwrap();
+        let err = hub_token_flag_value(&matches).unwrap_err();
+        assert!(err.to_string().contains("64 hex"), "clear error: {err}");
+    }
+
+    #[test]
+    fn flag_parsing_rejects_bad_agent_name() {
+        let matches = build_cli()
+            .try_get_matches_from(["muse-installer", "--agent-name", "jeff smith"])
+            .unwrap();
+        let err = agent_name_flag_value(&matches).unwrap_err();
+        assert!(
+            err.to_string().contains("letters, digits"),
+            "clear error: {err}"
+        );
     }
 }

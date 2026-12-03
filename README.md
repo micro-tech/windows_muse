@@ -36,6 +36,8 @@ muse.ai sends `X-Frame-Options: SAMEORIGIN` and CSP `frame-ancestors 'self'` (ve
 
 The watcher needs a hub token. It lives ONLY in an on-machine config file — never in the repo, never in chat.
 
+The installer asks for the token and agent name at install time (see Installing, step 4) and writes them into a fresh config. The manual steps below are the fallback — and how to change the token or name on an existing install, which the installer never touches.
+
 1. Copy `config.example.toml` to the app config directory:
    - Windows: `%APPDATA%\muse-windows-app\config.toml`
    - Linux: `~/.config/muse-windows-app/config.toml`
@@ -119,10 +121,14 @@ The repo ships a small standalone Rust installer (`installer/`) that copies the 
    ```
    muse-installer.exe --from C:\path\to\muse-windows-app.exe
    ```
-4. Edit `%APPDATA%\muse-windows-app\config.toml` and replace `PASTE_YOUR_HUB_TOKEN_HERE` with your hub token (the installer never writes a real token). Restart the app.
+4. When the installer prompts for them, paste your hub token (masked; leave it blank to keep the placeholder and fill it in later) and confirm the agent name — this install's name on the chat hub, default `john`. The token and name are written into the fresh `config.toml` only; an existing config is never touched. A token change on an existing install is still a manual `config.toml` edit. The installer writes only a token YOU supply at install time, never a baked-in one. Restart the app after changing the config.
+
+Installing for someone else (e.g. Jeff): mint a hub token for them on the KVM (`token add <name>`, with the hub config so it lands in the real database), hand the token to them directly — never in chat — and they paste it at install time along with their agent name (e.g. `jeff`). Their install then answers only to its own name: `to:"jeff"` runs there, `to:"john"` is ignored. Remote terminal commands default to OFF for a non-`john` install (the installer asks, default No); with them off, nobody can run commands on that PC via the hub. If the token is left blank, the hub stays unconfigured but the crew pane still works (it reads the public feed, no token needed). A token that passes the installer's format check (64 hex chars) can still be rejected by the hub — that surfaces as a hub-status error on first app launch, not at install time.
 
 Flags:
 - `--silent` / `-s` — no prompts, defaults (install dir, both shortcuts, reinstall over an existing install).
+- `--hub-token <TOKEN>` — hub token to write into a fresh config (64 hex chars; fails fast on a malformed value).
+- `--agent-name <NAME>` — agent name for this install (default `john`). A non-`john` name in silent mode keeps remote commands off — there is no silent opt-in.
 - `--uninstall` — removes the install dir, both shortcuts, and the uninstaller registration. Your `config.toml` (hub token) is left alone — delete it by hand if you want it gone.
 - `--force` / `-f` — reinstall over an existing install without asking (interactive mode only; silent already overwrites).
 - `--from <path>` — path to the `muse-windows-app.exe` to install. Without it, the installer looks next to itself, then at the repo's `src-tauri/target/release/`.
