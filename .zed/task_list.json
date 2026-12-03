@@ -165,6 +165,84 @@
           "details": "On the ASUS: build the installer, run a scratch install (non-default dir) with a throwaway Jeff token (mint then revoke afterwards): confirm the hub connects and chat rooms work; send a `to:'jeff'` command and confirm it runs only on that install; send a `to:'john'` command and confirm it is ignored there; send a plain `!` command from cobble-jr and confirm it does NOT run (allowed_senders empty); reinstall over it and confirm the existing config (token + name) is untouched; install once more with a blank token and confirm the hub shows 'not configured' while the crew pane still works. Only after all of that passes is the installer ready to send to Jeff."
         }
       ]
+    },
+    {
+      "id": 5,
+      "title": "V2: per-user installer packages — admin login page, mint key, custom config, zip",
+      "description": "V2 of the Muse Windows app for many users / many muse.ai agents. John sends the installer to someone (e.g. his brother Jeff); that person's install has its own hub key + agent name + its own terminal. End-to-end flow: John logs into chat.micro-tech.xyz (new admin login page) -> add user -> key -> build script makes a custom config + zips the installer package -> sends the zip to that person -> they install, app pre-configured with their key + name. Depends on task 4 (installer prompts + per-install identity). Hub source LOCATED in the sandbox at ~/workspace/chat-hub-build (Rust, axum 0.8, version 0.1.0, Oct 31 tree; tarball ~/workspace/your_files/chat-hub-20261031.tar.gz is the same tree) — NOT a git repo, no remote; the chat-hub repo was never created, so the hub half has no version control until 5.1 lands it.",
+      "status": "pending",
+      "dependencies": [4],
+      "priority": "medium",
+      "details": "Hub survey (read in ~/workspace/chat-hub-build): the hub is API-only — routes are /health, /api/messages (GET/POST), /api/rooms, /api/ws-ticket, /ws (src/server.rs build_router); there is NO static file serving, NO login page, NO admin routes, NO mint endpoint. Connector doc line 94: 'This connector cannot mint tokens. Tokens are minted on the hub host only, and there is no registration endpoint.' Cargo.toml has NO password-hashing crate, NO session/cookie crate, NO static serving — all new deps for the login page. Config (src/config.rs) has no admin section; Config::load runs once at startup in main.rs serve(), so admin creds need a hub restart. Tokens are 32 random bytes hex-encoded (src/auth.rs generate_token, 64 chars), stored as SHA-256 hashes (store.rs add_agent at :227 refuses duplicate names with 'already exists', inserts name + hash; CLI token add at main.rs:61-75 prints the token once and never again). The admin login page follows the PROVEN observer pattern (observer/README.md): a single index.html, no framework, no external resources, same-origin /api + /ws ticket flow, token in sessionStorage only, HTML-escape everything; Apache serves it via Alias + ProxyPass exclusion exactly like /index.html -> /var/www/chat/index.html (deploy/chat.micro-tech.xyz.conf in the tarball; the hub binds 127.0.0.1:8080 only, Apache is the sole public listener). The installer has NO --config flag today (flags: --silent/-s, --uninstall, --force/-f, --from PATH; installer/src/main.rs ~555-584) and never overwrites an existing config (ensure_config ~155-166 writes only when config.toml does not exist). config.example.toml line 20 has allowed_senders = [cobble-jr, john] and line 33 has agent_name = 'john' commented out. KVM binary match UNVERIFIED: the sandbox tree may or may not match the deployed binary — 5.1 must confirm before any hub code is built on it. Security rules (apply to every subtask): keys are per-user and separately revocable; the zip carries a LIVE bearer token — one person only, private channel, never public; the script and installer must never log, print, or echo a token after creation; the admin password is stored HASHED, never plaintext in config or chat.",
+      "testStrategy": "Sandbox: cargo test for the hub crate (config parse, login accept/reject, mint gating, list/revoke) + cargo test for the installer crate (beside-the-exe config rules) + task-list JSON validation. ASUS + KVM (John's steps, 5.11): admin login, mint, package build, scratch Jeff install, addressing isolation, no-overwrite, zip hygiene. Sandbox cannot run the installer end-to-end (require_windows refuses non-Windows) and cannot compile the Tauri app (no GTK3) — the ASUS install is the real verification; the KVM deploy is John's hands (Cobble jr has no KVM SSH).",
+      "subtasks": [
+        {
+          "id": "5.1",
+          "status": "pending",
+          "title": "Hub source: verify KVM binary matches the sandbox tree, put it under version control",
+          "details": "Before any hub code is written: confirm the deployed hub binary on the KVM matches ~/workspace/chat-hub-build (version 0.1.0, Oct 22-31 tree). John's check on the KVM: look for a source checkout, compare the running binary's behavior/version against this tree, or rebuild from this tree and deploy. Then put the tree under version control — create the micro-tech/chat-hub repo (still ahead from the earlier plan) and push this tree as its first commit — so the hub half has a real home, a PR path, and a base the builder can branch from. Until this lands, the sandbox tree is the source of truth; record its provenance (Oct 31 tarball + this directory) in the task. If the KVM binary does NOT match this tree, stop and reconcile first — do not build the login page on the wrong code."
+        },
+        {
+          "id": "5.2",
+          "status": "pending",
+          "title": "Hub config: [admin] section (username + password hash), hash-password CLI",
+          "details": "Add an [admin] section to the hub Config struct (chat-hub-build/src/config.rs): username (string) + password_hash (string). The password is hashed with argon2 — add the argon2 crate (no password hasher exists in Cargo.toml today; sha2 alone is NOT a password hash; bcrypt is acceptable if argon2 does not fit, decide in the build and record why). John sets the values in /etc/chat-hub/config.toml, file root-only 0600 like /etc/chat-hub/crew-feed-token. Add a `chat-hub hash-password` CLI subcommand (main.rs, alongside token add/list/revoke) that reads a password from the terminal without echo and prints the argon2 hash for John to paste into config.toml — the password itself is never written to a file, never printed, never sent anywhere. Config::load runs once at startup, so admin creds need a hub restart to take effect; document that. Missing [admin] section means the admin endpoints stay disabled (fail closed)."
+        },
+        {
+          "id": "5.3",
+          "status": "pending",
+          "title": "Hub admin session + mint endpoints (server.rs)",
+          "details": "New routes in chat-hub-build/src/server.rs build_router, following the existing bearer_agent + error_body patterns: POST /api/admin/login {username, password} -> short-lived admin session token on success (constant-time compare against the config password hash; failed logins return an indistinguishable 401 and are rate-limited with a stricter login bucket than the message limiter — brute-force protection); POST /api/admin/token/add {name} -> {token} (ADMIN-SESSION-GATED ONLY — it must NEVER accept a bearer agent token, not even John's 'john' token, so a leaked agent token cannot mint new tokens; reuses store.add_agent + auth::generate_token, the same code path as CLI token add; duplicate name returns a clean 'already exists' error from store.rs:227); GET /api/admin/token/list (names + hash prefixes only, never token values); POST /api/admin/token/revoke {name}. Admin session storage: new in-memory session map reusing the TicketStore pattern (single-use/short-lived tokens, server.rs TicketStore) — no cookie/session crate exists and no heavyweight session framework without cause. All admin endpoints return indistinguishable 401s to non-admin callers. Unit + integration tests in the hub crate (see 5.8)."
+        },
+        {
+          "id": "5.4",
+          "status": "pending",
+          "title": "Admin login page (static, Apache-served, observer pattern)",
+          "details": "A single admin.html following the observer pattern (observer/README.md: one file, no framework, no external resources, same-origin /api, sessionStorage only, HTML-escape everything, never execute chat content). Served by Apache via Alias + ProxyPass exclusion exactly like /index.html -> /var/www/chat/index.html (deploy/chat.micro-tech.xyz.conf). Page flow: login form (username + password) -> POST /api/admin/login -> session token kept in sessionStorage only (dies with the tab); add-user form (name) -> POST /api/admin/token/add -> shows the new token ONCE with a copy button and a 'save it now, it will never be shown again' warning; token list (names + hash prefixes) + revoke buttons via the list/revoke endpoints. The page never logs, persists, or re-displays a token value. A 401 from any admin call clears the session and re-prompts the login. No token value in page source, comments, or error text."
+        },
+        {
+          "id": "5.5",
+          "status": "pending",
+          "title": "Build script (ASUS, PowerShell): name in, zip out",
+          "details": "A PowerShell script John runs on the ASUS (where the exes are built; a .ps1 fits Windows with no new toolchain — the installer is Rust, but the script is packaging, not app code). Usage: .\\New-UserPackage.ps1 -Name jeff [-Key <pasted>] . Steps: (1) build the app exe (cargo tauri build) and the installer exe (cargo build --release --manifest-path installer/Cargo.toml), failing loudly if either build fails; (2) get the key — PRIMARY: John pastes the key minted on the admin page (5.4) via -Key or an interactive prompt; FALLBACK: he minted it via the KVM CLI `token add <name>` with --config /etc/chat-hub/config.toml and pastes that (the CLI without --config writes a stray ./hub.db — the script must NEVER mint a key itself, it only takes one as input; the script cannot fetch a key over HTTPS, there is no mint API); (3) write custom config.toml (hub_url https://chat.micro-tech.xyz, hub_token = the key, agent_name = the name, allowed_senders per the task-4 rule — empty list unless the name is 'john', which keeps [cobble-jr, john]); (4) zip installer exe + app exe + custom config.toml + a short README (how Jeff installs; 'this zip contains a live key for you only — do not forward it'). Validate the key format (64 hex chars, same rule as 4.5) before writing anything. NEVER print, echo, or log the key value — not in console output, not in the zip, not in any log file. Measure the zip size on the ASUS and record it in the docs."
+        },
+        {
+          "id": "5.6",
+          "status": "pending",
+          "title": "Installer consumes a pre-made config (beside-the-exe lookup)",
+          "details": "Installer change (installer/src/main.rs): when running, check for a config.toml beside the installer exe FIRST — the same lookup pattern as the --from exe lookup (main() ~598-604 locates the app exe next to the installer, then the repo target dir). If a beside-the-exe config.toml exists, install THAT as the fresh config — ONLY when no config exists yet in %APPDATA%\\muse-windows-app (the ensure_config never-overwrite rule, ~155-166, is unchanged: an existing config is kept verbatim even when a beside-the-exe config is present). Otherwise fall back to the template path from task 4 (prompts fill it in). Document the precedence (beside-the-exe config > prompts/template) in the README. Alternative considered and NOT taken: a --config flag — the beside-the-exe lookup matches the existing --from behavior and needs no new flag; a flag stays as a follow-up if John asks for it."
+        },
+        {
+          "id": "5.7",
+          "status": "pending",
+          "title": "Multi-user gaps beyond task 4: verify each, do not invent",
+          "details": "Confirm from code what task 4 already covers vs what is genuinely missing for many users / many muse.ai agents: agent_name per install covers identity (task 4); the crew pane already shows all agents via the public feed (no token); the muse.ai view is the installing user's own Muse (Jeff signs in with his own Facebook). Gaps to VERIFY (not assume) in this subtask: does the app show which agent_name it is running as anywhere (if not, add a status line so Jeff can see his install is 'jeff'); the 'hub: not configured' state when a config has no token; the multi-user model documented (one install = one person = one terminal, addressed by name). Anything already covered is recorded as covered, not rebuilt."
+        },
+        {
+          "id": "5.8",
+          "status": "pending",
+          "title": "Tests: hub admin endpoints, installer beside-the-exe config, script dry run",
+          "details": "Hub crate (chat-hub-build, cargo test): config parses with [admin] and falls back cleanly without it; login accepts correct creds and rejects wrong creds with an indistinguishable 401; mint endpoint rejects bearer agent tokens (including the 'john' token) and no-session callers; duplicate name returns the clean error; list never returns token values; revoke works; admin endpoints stay disabled when no [admin] section is configured. Installer crate: beside-the-exe config installed on a fresh install only; existing config byte-identical after an install with a beside-the-exe config present; precedence (beside-the-exe > template) covered. Script: dry run with a throwaway key validates the format check and zip contents (installer exe + app exe + config + README present) without the key appearing in any output or log. Existing tests stay green (hub suite + installer 16 tests)."
+        },
+        {
+          "id": "5.9",
+          "status": "pending",
+          "title": "Error checking: bad key, missing exes, admin config, restart required",
+          "details": "Bad key format (not 64 hex) is rejected before anything is written, in the script and in the installer prompt path (task 4 rule). Missing app exe or installer exe fails the script before packaging (same fail-fast as the installer's resolve_app_exe). Admin config problems fail loudly at hub startup (bad TOML, missing [admin] values) — never silently run with admin disabled while the page claims otherwise. Hub restart is REQUIRED after an admin config change; surface that in the docs and in the admin page if the endpoints are absent (a clear 'admin not configured' state, not a hanging login). A token that passes the format check but is rejected by the hub surfaces on first app launch via the existing hub-status error — do not fake success at install time. Admin page errors never leak token values."
+        },
+        {
+          "id": "5.10",
+          "status": "pending",
+          "title": "Docs: admin setup, add-user flow, build-script usage, zip security rules",
+          "details": "README/docs updates: (a) hub admin setup — [admin] in /etc/chat-hub/config.toml, the hash-password CLI, hub restart, Apache Alias lines for admin.html; (b) the add-user flow (log in, add user, copy the token once); (c) build-script usage (one name in, one zip out; -Key vs pasted; KVM CLI fallback with the --config warning); (d) zip security rules — one person only, private channel, never public, revoke on the admin page if it is forwarded by mistake, and the key is never logged or printed; (e) the Jeff walkthrough end to end (mint -> script -> zip -> install -> chat rooms + crew pane work, terminal addressed by 'jeff'). Keep the task-4 docs accurate: the installer prompts are still there for manual installs; the script path is the pre-configured alternative."
+        },
+        {
+          "id": "5.11",
+          "status": "pending",
+          "title": "Live drill (John's steps, ASUS + KVM): login, mint, package, scratch Jeff install",
+          "details": "On the KVM (John's hands): set the admin creds in /etc/chat-hub/config.toml (hash-password CLI), restart the hub, confirm the login page loads at chat.micro-tech.xyz. Log in, add user 'jeff' (revoke the throwaway afterwards if this is only a drill, or keep it for the real send — decide before running). On the ASUS: run the build script for jeff, inspect the zip (config has Jeff's key + agent_name 'jeff', no token value in any script output or log), then a scratch install from the package (non-default dir) and confirm: hub connects and chat rooms work; a `to:'jeff'` command runs only on that install; a `to:'john'` command is ignored there; a plain `!` command from cobble-jr does NOT run (allowed_senders empty); reinstall keeps the existing config untouched. Only after all of that passes is a package ready to send to Jeff."
+        }
+      ]
     }
   ]
 }
