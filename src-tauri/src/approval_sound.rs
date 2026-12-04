@@ -2,31 +2,27 @@
 //!
 //! The muse.ai child WebView gets an initialization script (see
 //! [`build_init_script`]) that sets up `window.__MUSE_ALERT`: an enabled
-//! flag, a Web Audio two-tone beep, and a gesture unlock for the
-//! `AudioContext` (autoplay policy). The card watcher (task 2.3) is added
-//! later and calls `window.__MUSE_ALERT.beep()` when it detects an
-//! approval card. The detection marker is NOT pinned yet (task 2.1) — do
-//! not guess a selector here.
+//! flag, a Web Audio two-tone beep, a gesture unlock for the
+//! `AudioContext` (autoplay policy), and the approval-card watcher
+//! (task 2.3) — a MutationObserver that beeps when a card appears.
+//! Marker pinned in task 2.1 from a live capture:
+//! `[data-testid="hatch-inline-approval-card"]`, fallback
+//! `[data-hatch-composer-approval-stack]`. The card is in the main
+//! document (no shadow DOM, no iframe).
 //!
 //! Toggle state lives in `Settings.approval_sound` (default true) and is
 //! baked into the init script at startup; flipping the toggle updates the
 //! live flag via `muse.eval` and plays one test beep when turned on, so
 //! John can verify the audio path without waiting for a real approval.
-//!
-//! The `dump_dom` command is TEMPORARY (task 2.1): it captures the live
-//! page DOM so the detection marker can be pinned. Remove it (and its
-//! header button) once 2.1 is done and the watcher (2.3) is built.
 
-use crate::config::{app_config_dir, load_settings, save_settings};
-use tauri::{Emitter, EventTarget, Listener, Manager};
+use crate::config::{load_settings, save_settings};
+use tauri::Manager;
 
 /// Build the initialization script for the muse.ai child WebView.
 ///
 /// `enabled` is baked in as `window.__MUSE_ALERT.enabled` at startup.
-/// The script runs before page scripts on every load, so the beep +
-/// gesture unlock survive reloads and SPA navigation. The card watcher
-/// (task 2.3) will be added to this script once the marker is pinned
-/// (task 2.1).
+/// The script runs before page scripts on every load, so the beep,
+/// gesture unlock, and card watcher survive reloads and SPA navigation.
 pub fn build_init_script(enabled: bool) -> String {
     INIT_SCRIPT.replace(
         "__MUSE_ALERT_ENABLED__",
@@ -39,9 +35,11 @@ pub fn build_init_script(enabled: bool) -> String {
 /// https://muse.ai (origin guard) and installs once per page load.
 const INIT_SCRIPT: &str = r#"// Approval-sound init script (injected by the Windows app into the
 // muse.ai WebView). Sets up window.__MUSE_ALERT: enabled flag, Web Audio
-// two-tone beep, gesture unlock for the AudioContext (autoplay policy).
-// The card watcher (task 2.3) is added later and calls
-// window.__MUSE_ALERT.beep() when it detects an approval card.
+// two-tone beep, gesture unlock for the AudioContext (autoplay policy),
+// and the approval-card watcher (task 2.3) that beeps when a card
+// appears. Marker pinned in task 2.1 from a live capture:
+// [data-testid="hatch-inline-approval-card"], fallback
+// [data-hatch-composer-approval-stack].
 (function () {
   "use strict";
   if (window.location.origin !== "https://muse.ai") return;
@@ -127,45 +125,79 @@ const INIT_SCRIPT: &str = r#"// Approval-sound init script (injected by the Wind
   alert.unlockAudio = unlockAudio;
   window.__MUSE_ALERT = alert;
 
-  // TEMPORARY (task 2.1): answer DOM-dump requests over Tauri events.
-  // dump_dom (Rust) cannot use eval_with_callback: on this page its
-  // callback never fires (WRY's ExecuteScriptWithResult silently drops
-  // the callback when its result is null), so the 15 s wait always
-  // times out. Events use the IPC path instead, which the page CSP does
-  // not block. Remove once 2.1 is done and the watcher (2.3) is built.
-  var dumpListenerInstalled = false;
-  function installDumpListener() {
-    if (dumpListenerInstalled) return true;
-    var ev = window.__TAURI__ && window.__TAURI__.event;
-    if (!ev || typeof ev.listen !== "function" || typeof ev.emit !== "function") return false;
-    dumpListenerInstalled = true;
-    ev.listen("muse-dump-dom-request", function () {
-      var html = "";
-      try {
-        html = document.documentElement ? document.documentElement.outerHTML : "";
-      } catch (e) {
-        html = "ERROR: " + e;
+  // --- Approval-card watcher (task 2.3). ---
+  // Marker pinned in task 2.1 from a live Gmail-send approval capture
+  // (approval-dom-dump-1.html): the card carries
+  // data-testid="hatch-inline-approval-card" (exactly 1 occurrence,
+  // unique to the card). Fallback is the wrapper
+  // data-hatch-composer-approval-stack, which only counts when it
+  // contains a decision button (data-hatch-approval-primary-action) —
+  // an empty wrapper must not beep. Do NOT key on the text "Needs
+  // approval" alone: it appears in 6 places (sidebar/header/avatar).
+  // The card is in the main document (no shadow DOM, no iframe).
+  var CARD_SELECTOR = '[data-testid="hatch-inline-approval-card"]';
+  var STACK_SELECTOR = '[data-hatch-composer-approval-stack]';
+  var ACTION_SELECTOR = '[data-hatch-approval-primary-action="true"]';
+  var BEEP_COOLDOWN_MS = 2000;
+
+  function isCard(node) {
+    if (!node || node.nodeType !== 1) return false;
+    if (node.matches(CARD_SELECTOR)) return true;
+    if (node.matches(STACK_SELECTOR)) {
+      return !!node.querySelector(ACTION_SELECTOR);
+    }
+    return false;
+  }
+
+  function installWatcher() {
+    if (!document.body) {
+      // Init script runs before the body is parsed; retry once the DOM
+      // is ready.
+      document.addEventListener("DOMContentLoaded", installWatcher, { once: true });
+      return;
+    }
+    var seen = new WeakSet();
+    var lastBeepAt = 0;
+
+    function noteCard(card) {
+      if (!isCard(card) || seen.has(card)) return;
+      seen.add(card);
+      var now = Date.now();
+      if (now - lastBeepAt < BEEP_COOLDOWN_MS) return;
+      lastBeepAt = now;
+      beep(); // no-ops when the toggle is off
+    }
+
+    function checkNode(node) {
+      if (!node || node.nodeType !== 1) return;
+      if (isCard(node)) noteCard(node);
+      var found = node.querySelectorAll(CARD_SELECTOR + ", " + STACK_SELECTOR);
+      for (var i = 0; i < found.length; i++) noteCard(found[i]);
+    }
+
+    function forgetNode(node) {
+      if (!node || node.nodeType !== 1) return;
+      if (seen.has(node)) seen.delete(node);
+      var inner = node.querySelectorAll ? node.querySelectorAll(CARD_SELECTOR + ", " + STACK_SELECTOR) : [];
+      for (var i = 0; i < inner.length; i++) seen.delete(inner[i]);
+    }
+
+    var observer = new MutationObserver(function (mutations) {
+      for (var i = 0; i < mutations.length; i++) {
+        var m = mutations[i];
+        for (var a = 0; a < m.addedNodes.length; a++) checkNode(m.addedNodes[a]);
+        // Re-arm: a removed card can beep again if it reappears.
+        for (var r = 0; r < m.removedNodes.length; r++) forgetNode(m.removedNodes[r]);
       }
-      ev.emit("muse-dom-captured", html).catch(function () {
-        console.warn("[muse-alert] muse-dom-captured emit failed");
-      });
-    }).catch(function (err) {
-      console.warn("[muse-alert] muse-dump-dom-request listen failed", err);
     });
-    return true;
+    observer.observe(document.body, { childList: true, subtree: true });
+    alert.observer = observer;
+
+    // Card may already be present (observer installed after it rendered).
+    checkNode(document.body);
   }
-  // The Tauri global is normally injected before init scripts run, but
-  // retry briefly in case it is not there yet; give up after ~10 s so a
-  // webview without the event API fails visibly in the console instead
-  // of silently.
-  if (!installDumpListener()) {
-    var dumpAttempts = 0;
-    var dumpTimer = window.setInterval(function () {
-      if (installDumpListener() || ++dumpAttempts >= 40) {
-        window.clearInterval(dumpTimer);
-      }
-    }, 250);
-  }
+
+  installWatcher();
 })();
 "#;
 
@@ -194,58 +226,4 @@ pub fn set_approval_sound(app: tauri::AppHandle, enabled: bool) -> Result<bool, 
 #[tauri::command]
 pub fn get_approval_sound() -> bool {
     load_settings().approval_sound
-}
-
-/// TEMPORARY helper for task 2.1 (live observation of the approval card
-/// DOM on the ASUS). Captures the muse.ai page's full HTML over Tauri
-/// events and writes it to `approval-dom-dump.html` in the app config dir
-/// (`%APPDATA%\muse-windows-app`), returning the path. John triggers a
-/// real approval, then invokes this to capture the card's DOM so the
-/// detection marker can be pinned (2.1).
-///
-/// Why events, not `eval_with_callback`: on this page the eval callback
-/// never fires (WRY's `ExecuteScriptWithResult` silently drops the
-/// callback when its result is null, so the 15 s wait always timed out
-/// even though the page was loaded). The init script (which bypasses the
-/// page CSP) listens for `muse-dump-dom-request` and answers with
-/// `muse-dom-captured` carrying `outerHTML`; the event IPC path does not
-/// use `ExecuteScriptWithResult` at all.
-///
-/// TEMPORARY — remove once 2.1 is done and the watcher (2.3) is built.
-/// TODO(2.1): remove this command (and its header button) once the
-/// marker is pinned.
-#[tauri::command]
-pub fn dump_dom(app: tauri::AppHandle) -> Result<String, String> {
-    // The muse webview must exist (it is the target of the request event).
-    let Some(_muse) = app.get_webview("muse") else {
-        return Err("muse webview not found".to_string());
-    };
-    // One-shot response listener, registered BEFORE the request is
-    // emitted so the answer cannot arrive before we are listening.
-    let (tx, rx) = std::sync::mpsc::channel::<String>();
-    let listener_id = app.once_any("muse-dom-captured", move |event| {
-        let _ = tx.send(event.payload().to_string());
-    });
-    // Ask the init script for the DOM. If the emit itself fails, drop
-    // the listener we just registered so it does not leak.
-    if let Err(err) = app.emit_to(EventTarget::webview("muse"), "muse-dump-dom-request", ()) {
-        app.unlisten(listener_id);
-        return Err(err.to_string());
-    }
-    let json = rx
-        .recv_timeout(std::time::Duration::from_secs(15))
-        .map_err(|_| {
-            app.unlisten(listener_id);
-            "timed out waiting for the muse.ai DOM (page may not have loaded yet)".to_string()
-        })?;
-    // The event payload is the HTML JSON-serialized as a string, so
-    // unquote it. Fall back to the raw text if unquoting fails.
-    let html: String = serde_json::from_str(&json).unwrap_or(json);
-    let Some(dir) = app_config_dir() else {
-        return Err("no app config dir".to_string());
-    };
-    std::fs::create_dir_all(&dir).map_err(|err| err.to_string())?;
-    let path = dir.join("approval-dom-dump.html");
-    std::fs::write(&path, html).map_err(|err| err.to_string())?;
-    Ok(path.to_string_lossy().to_string())
 }
