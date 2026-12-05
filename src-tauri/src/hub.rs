@@ -67,6 +67,10 @@ pub struct HubStatus {
     pub configured: bool,
     /// Last poll error, if any (for the UI to show why it is not working).
     pub last_error: Option<String>,
+    /// This install's hub agent name (`agent_name` in config.toml) — the
+    /// header shows it so a multi-user install can see who it is running
+    /// as ("hub: watching as jeff"). Empty when no config is loaded.
+    pub agent_name: String,
 }
 
 /// The watcher's shared status, kept in app state.
@@ -85,6 +89,7 @@ pub fn start_hub_watcher(app: AppHandle) {
                 &app,
                 false,
                 Some(format!("failed to build HTTP client: {}", err)),
+                "",
             );
             return;
         }
@@ -112,11 +117,12 @@ fn start_command_watcher(app: AppHandle, client: reqwest::blocking::Client) {
                     Some(
                         "hub not configured — add hub_url and hub_token to config.toml".to_string(),
                     ),
+                    "",
                 );
                 thread::sleep(CONFIG_RETRY_INTERVAL);
                 continue;
             };
-            set_status(&app, true, None);
+            set_status(&app, true, None, &config.agent_name);
 
             let result = poll_room(
                 &client,
@@ -152,20 +158,21 @@ fn start_command_watcher(app: AppHandle, client: reqwest::blocking::Client) {
                 },
             );
             match result {
-                Ok(()) => set_status(&app, true, None),
-                Err(err) => set_status(&app, true, Some(err)),
+                Ok(()) => set_status(&app, true, None, &config.agent_name),
+                Err(err) => set_status(&app, true, Some(err), &config.agent_name),
             }
             thread::sleep(POLL_INTERVAL);
         }
     });
 }
 
-fn set_status(app: &AppHandle, configured: bool, last_error: Option<String>) {
+fn set_status(app: &AppHandle, configured: bool, last_error: Option<String>, agent_name: &str) {
     if let Some(state) = app.try_state::<HubStatusState>() {
         if let Ok(mut status) = state.lock() {
             *status = HubStatus {
                 configured,
                 last_error: last_error.clone(),
+                agent_name: agent_name.to_string(),
             };
         }
     }
@@ -174,6 +181,7 @@ fn set_status(app: &AppHandle, configured: bool, last_error: Option<String>) {
         HubStatus {
             configured,
             last_error,
+            agent_name: agent_name.to_string(),
         },
     );
 }

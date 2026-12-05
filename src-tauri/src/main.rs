@@ -129,7 +129,7 @@ fn run_terminal_command(
     run_terminal_command_streaming(app, command, source)
 }
 
-/// Hub watcher status for the UI (configured? last error?).
+/// Hub watcher status for the UI (configured? last error? running as?).
 #[tauri::command]
 fn get_hub_status(state: tauri::State<'_, HubStatusState>) -> HubStatus {
     state
@@ -138,6 +138,7 @@ fn get_hub_status(state: tauri::State<'_, HubStatusState>) -> HubStatus {
         .unwrap_or(HubStatus {
             configured: false,
             last_error: None,
+            agent_name: String::new(),
         })
 }
 
@@ -149,6 +150,7 @@ fn main() {
         .manage(HubStatusState::new(HubStatus {
             configured: false,
             last_error: None,
+            agent_name: String::new(),
         }))
         .manage(CrewState::default())
         .invoke_handler(tauri::generate_handler![
