@@ -162,7 +162,7 @@ A `config.toml` sitting beside the installer exe is installed verbatim as the fr
 ### Jeff walkthrough (end to end)
 
 1. John logs into the admin page and adds user `jeff`, copies the token once. (Or mints it on the KVM CLI with `--config`.)
-2. On the ASUS: `.\New-UserPackage.ps1 -Name jeff`, paste the token at the prompt. Inspect the zip: `config.toml` holds Jeff's key and `agent_name = "jeff"`; no token value appears in any script output.
+2. On the ASUS: `.\New-UserPackage.ps1 -Name jeff`, paste the token at the prompt. Inspect the zip: `config.toml` holds Jeff's key and `agent_name = "jeff"`; no token value appears in any script output. Note the printed zip size and record it in the README's V2 section (the script prints it).
 3. Send `muse-windows-app-jeff.zip` to Jeff over a private channel.
 4. Jeff unzips it anywhere, double-clicks `muse-installer.exe`, and clicks through — no token to type, no settings to fill in.
 5. Jeff signs in to Muse with his own Facebook. The header reads `hub: watching as jeff`; the crew pane shows the crew; a `to:"jeff"` command from cobble-jr runs in his terminal, a `to:"john"` command is ignored, and a plain `!` command does not run (`allowed_senders` is empty).

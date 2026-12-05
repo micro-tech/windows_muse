@@ -188,6 +188,7 @@ To uninstall: Settings → Apps → Muse for Windows → Uninstall.
     Compress-Archive -Path $zipItems -DestinationPath $zipPath -CompressionLevel Optimal
     Write-Host ''
     Write-Host "Package ready: $zipPath"
+    Write-Host "  Size: $([math]::Round((Get-Item $zipPath).Length / 1MB, 2)) MB"
     Write-Host "  User: $Name (agent name $Name, hub token set, never printed here)"
     Write-Host '  Contents: muse-installer.exe + muse-windows-app.exe + config.toml + README.txt'
     Write-Host '  Send it over a private channel only — it holds a live token.'
