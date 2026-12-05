@@ -7,6 +7,11 @@
 //! if one does not already exist, and registers an uninstaller under
 //! HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall.
 //!
+//! A finished `config.toml` sitting next to the installer exe is installed
+//! verbatim instead (per-user packages from `New-UserPackage.ps1`) —
+//! still only when no config exists yet, and still never over an
+//! existing one.
+//!
 //! It does NOT build the app from source — build it first with
 //! `cargo tauri build`, then run this installer next to the built exe
 //! (or pass `--from <path>`).
@@ -202,6 +207,78 @@ fn load_config_template(installer_dir: &Path) -> Result<String> {
             .with_context(|| format!("Failed to read {}", next_to_installer.display()));
     }
     Ok(EMBEDDED_CONFIG_TEMPLATE.to_string())
+}
+
+/// A finished `config.toml` sitting next to the installer exe — the
+/// per-user package built by `New-UserPackage.ps1`. It is installed
+/// verbatim as the fresh config (see `resolve_config_text`): never
+/// edited, never merged with prompt/flag values, and never applied over
+/// an existing config (`ensure_config` still wins there).
+///
+/// The token and agent name inside it are validated before anything is
+/// written, so a bad package fails fast here instead of installing a
+/// config the app cannot use.
+fn load_beside_config(installer_dir: &Path) -> Result<Option<String>> {
+    let path = installer_dir.join(CONFIG_FILE);
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let text =
+        fs::read_to_string(&path).with_context(|| format!("Failed to read {}", path.display()))?;
+    validate_beside_config(&text)?;
+    Ok(Some(text))
+}
+
+/// Validate the token / agent name in a beside-the-exe config. Anything
+/// else in the file passes through untouched.
+///
+/// - `hub_token`: absent or the placeholder means "not configured yet"
+///   (same as the template path); anything else must be 64 hex chars.
+/// - `agent_name`: when present it must pass the same check as the
+///   prompt/flag path, or the app would fail to parse the config.
+fn validate_beside_config(text: &str) -> Result<()> {
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut parts = trimmed.splitn(2, '=');
+        let key = parts.next().unwrap_or("").trim();
+        let value = parts.next().unwrap_or("").trim().trim_matches('"').trim();
+        match key {
+            "hub_token" if !value.is_empty() && value != HUB_TOKEN_PLACEHOLDER => {
+                if !is_valid_hub_token(value) {
+                    return Err(anyhow::anyhow!(
+                        "Invalid hub_token in the config.toml beside the installer: a hub token is 64 hex characters. Rebuild the package with a valid token, or remove the beside-the-exe config to fall back to the prompts."
+                    ));
+                }
+            }
+            "agent_name" if !value.is_empty() && !is_valid_agent_name(value) => {
+                return Err(anyhow::anyhow!(
+                    "Invalid agent_name {value:?} in the config.toml beside the installer: use letters, digits, '-' or '_' only, no spaces or quotes."
+                ));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Pick the config text for a fresh install. Precedence (task 5.6):
+/// a beside-the-exe config wins verbatim over the template path —
+/// prompts and `--hub-token` / `--agent-name` flags do not apply to it.
+/// Without one, the template goes through the usual substitutions.
+fn resolve_config_text(
+    beside_config: Option<&str>,
+    template: &str,
+    token: &str,
+    agent_name: &str,
+    allow_remote_commands: bool,
+) -> String {
+    match beside_config {
+        Some(text) => text.to_string(),
+        None => apply_config_substitutions(template, token, agent_name, allow_remote_commands),
+    }
 }
 
 enum ConfigOutcome {
@@ -427,7 +504,7 @@ fn show_welcome() {
     println!();
 }
 
-fn gather_options() -> Result<InstallOptions> {
+fn gather_options(beside_config: bool) -> Result<InstallOptions> {
     let mut options = InstallOptions::default();
     println!("{}Installation options:", CLIP);
 
@@ -447,6 +524,15 @@ fn gather_options() -> Result<InstallOptions> {
         .with_prompt("Create a Start Menu entry?")
         .default(true)
         .interact()?;
+
+    // A pre-made config beside the installer already carries the token
+    // and agent name — prompting for them would silently discard the
+    // answers (the beside config wins verbatim), so skip all three
+    // prompts when one is present.
+    if beside_config {
+        println!();
+        return Ok(options);
+    }
 
     // Hub token: masked input, blank allowed (keeps the placeholder, so
     // the hub stays unconfigured until the user fills it in). A malformed
@@ -497,7 +583,11 @@ fn gather_options() -> Result<InstallOptions> {
     Ok(options)
 }
 
-fn confirm_install(app_exe_src: &Path, options: &InstallOptions) -> Result<bool> {
+fn confirm_install(
+    app_exe_src: &Path,
+    options: &InstallOptions,
+    beside_config: bool,
+) -> Result<bool> {
     println!("{}Installation summary:", PAPER);
     println!("  📦 App exe: {}", app_exe_src.display());
     println!("  📁 Install to: {}", options.install_dir.display());
@@ -506,29 +596,36 @@ fn confirm_install(app_exe_src: &Path, options: &InstallOptions) -> Result<bool>
         yes_no(options.desktop_shortcut)
     );
     println!("  📋 Start Menu entry: {}", yes_no(options.start_menu));
-    println!("  👤 Agent name: {}", options.agent_name);
-    println!(
-        "  🔑 Hub token: {}",
-        if options.hub_token.is_empty() {
-            "not provided (placeholder kept)"
-        } else {
-            "provided (hidden)"
-        }
-    );
-    if options.agent_name != "john" {
+    if beside_config {
+        // The token/name prompts were skipped: the beside config carries
+        // them, so there is nothing to show here except the source.
+        println!("  📃 Config: pre-made config.toml beside the installer (installed as-is)");
+    } else {
+        println!("  👤 Agent name: {}", options.agent_name);
         println!(
-            "  🖥️  Remote terminal commands: {}",
-            yes_no(options.allow_remote_commands)
+            "  🔑 Hub token: {}",
+            if options.hub_token.is_empty() {
+                "not provided (placeholder kept)"
+            } else {
+                "provided (hidden)"
+            }
         );
+        if options.agent_name != "john" {
+            println!(
+                "  🖥️  Remote terminal commands: {}",
+                yes_no(options.allow_remote_commands)
+            );
+        }
     }
     println!(
         "  🔑 Config: {} (created only if missing — never overwritten)",
         config_dir().join(CONFIG_FILE).display()
     );
     // A config that already exists is never touched, so a token/name given
-    // here would silently not apply — say so before the user confirms.
+    // here — or a pre-made config beside the installer — would silently
+    // not apply. Say so before the user confirms.
     if config_dir().join(CONFIG_FILE).exists()
-        && (!options.hub_token.is_empty() || options.agent_name != "john")
+        && (beside_config || !options.hub_token.is_empty() || options.agent_name != "john")
     {
         println!("  ⚠️  A config already exists — the token/agent name above will NOT be applied. Edit config.toml by hand to change it.");
     }
@@ -541,7 +638,13 @@ fn confirm_install(app_exe_src: &Path, options: &InstallOptions) -> Result<bool>
         .context("Failed to read confirmation")
 }
 
-fn install(app_exe_src: &Path, options: &InstallOptions, silent: bool, force: bool) -> Result<()> {
+fn install(
+    app_exe_src: &Path,
+    options: &InstallOptions,
+    silent: bool,
+    force: bool,
+    beside_config: Option<&str>,
+) -> Result<()> {
     // Already installed? Interactive mode asks before overwriting; silent
     // and --force reinstall over the top.
     let existing = options.install_dir.join(APP_EXE);
@@ -582,13 +685,15 @@ fn install(app_exe_src: &Path, options: &InstallOptions, silent: bool, force: bo
     // Config — only if there isn't one already. The token/name choices
     // are applied to the template string first, but they only take effect
     // on the Created path: an existing config is never touched, even when
-    // a token/name was supplied.
+    // a token/name was supplied. A beside-the-exe config wins verbatim
+    // over the template path (see resolve_config_text).
     let installer_dir = current_exe
         .parent()
         .map(|p| p.to_path_buf())
         .unwrap_or_else(|| PathBuf::from("."));
     let template = load_config_template(&installer_dir)?;
-    let config_text = apply_config_substitutions(
+    let config_text = resolve_config_text(
+        beside_config,
         &template,
         &options.hub_token,
         &options.agent_name,
@@ -597,7 +702,9 @@ fn install(app_exe_src: &Path, options: &InstallOptions, silent: bool, force: bo
     match ensure_config(&config_dir(), &config_text)? {
         ConfigOutcome::Created(path) => {
             println!("  ✅ Created config at {}", path.display());
-            if options.hub_token.is_empty() {
+            if beside_config.is_some() {
+                println!("     Pre-made config installed as-is (token hidden).");
+            } else if options.hub_token.is_empty() {
                 println!("     Fill in your hub token there (replace {HUB_TOKEN_PLACEHOLDER}).");
             } else {
                 println!("     Hub token + agent name written (token hidden).");
@@ -825,27 +932,44 @@ fn main() -> Result<()> {
 
     show_welcome();
 
+    // A pre-made config.toml beside the installer (the per-user package
+    // from New-UserPackage.ps1) wins verbatim over prompts/flags/template
+    // — and a malformed one fails fast here, before any prompting or
+    // installing, so a bad package never writes a bad config.
+    let beside_config = load_beside_config(&installer_dir)?;
+    if beside_config.is_some() {
+        println!("Pre-made config found next to the installer — it will be installed as-is; token/name prompts skipped.");
+        println!();
+    }
+
     let options = if silent {
         println!("Running silent installation with default options...");
         // Flags supply the token/name; without them the silent defaults
         // stand (placeholder token, agent_name "john"). A non-john name
         // in silent mode keeps remote commands off — there is no silent
-        // opt-in.
+        // opt-in. A beside-the-exe config overrides the flags for the
+        // config content (see resolve_config_text).
         InstallOptions {
             hub_token: flag_token,
             agent_name: flag_agent_name,
             ..Default::default()
         }
     } else {
-        let options = gather_options()?;
-        if !confirm_install(&app_exe_src, &options)? {
+        let options = gather_options(beside_config.is_some())?;
+        if !confirm_install(&app_exe_src, &options, beside_config.is_some())? {
             println!("Installation cancelled.");
             return Ok(());
         }
         options
     };
 
-    install(&app_exe_src, &options, silent, force)
+    install(
+        &app_exe_src,
+        &options,
+        silent,
+        force,
+        beside_config.as_deref(),
+    )
 }
 
 #[cfg(test)]
@@ -1031,6 +1155,123 @@ mod tests {
             load_config_template(&installer_dir).unwrap(),
             "hub_url = \"https://override.invalid\"\n"
         );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn resolve_config_text_prefers_beside_verbatim() {
+        // A beside-the-exe config wins exactly as written — prompt/flag
+        // values (a different token and name) must not leak into it.
+        let beside = "hub_url = \"https://chat.micro-tech.xyz\"\nhub_token = \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"\nallowed_senders = []\nagent_name = \"jeff\"\n";
+        let out = resolve_config_text(
+            Some(beside),
+            EMBEDDED_CONFIG_TEMPLATE,
+            &"f".repeat(64),
+            "alice",
+            false,
+        );
+        assert_eq!(out, beside);
+    }
+
+    #[test]
+    fn resolve_config_text_falls_back_to_substitutions() {
+        let out = resolve_config_text(None, EMBEDDED_CONFIG_TEMPLATE, &test_token(), "jeff", false);
+        assert!(
+            out.contains(&format!("hub_token = \"{}\"", test_token())),
+            "token written: {out}"
+        );
+        assert!(out.contains("agent_name = \"jeff\""), "name written: {out}");
+        assert!(
+            out.contains("allowed_senders = []"),
+            "non-john locks senders: {out}"
+        );
+    }
+
+    #[test]
+    fn load_beside_config_none_when_absent() {
+        let root = scratch_dir("beside-absent");
+        let installer_dir = root.join("bin");
+        fs::create_dir_all(&installer_dir).unwrap();
+        assert!(load_beside_config(&installer_dir).unwrap().is_none());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn load_beside_config_reads_beside_file() {
+        let root = scratch_dir("beside-read");
+        let installer_dir = root.join("bin");
+        fs::create_dir_all(&installer_dir).unwrap();
+        let beside = "hub_token = \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"\nagent_name = \"jeff\"\n";
+        fs::write(installer_dir.join(CONFIG_FILE), beside).unwrap();
+        assert_eq!(load_beside_config(&installer_dir).unwrap().unwrap(), beside);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn load_beside_config_accepts_placeholder_token() {
+        let root = scratch_dir("beside-placeholder");
+        let installer_dir = root.join("bin");
+        fs::create_dir_all(&installer_dir).unwrap();
+        let beside = "hub_token = \"PASTE_YOUR_HUB_TOKEN_HERE\"\nagent_name = \"jeff\"\n";
+        fs::write(installer_dir.join(CONFIG_FILE), beside).unwrap();
+        assert_eq!(load_beside_config(&installer_dir).unwrap().unwrap(), beside);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn load_beside_config_rejects_bad_token() {
+        let root = scratch_dir("beside-bad-token");
+        let installer_dir = root.join("bin");
+        fs::create_dir_all(&installer_dir).unwrap();
+        fs::write(
+            installer_dir.join(CONFIG_FILE),
+            "hub_token = \"not-a-token\"\nagent_name = \"jeff\"\n",
+        )
+        .unwrap();
+        let err = load_beside_config(&installer_dir).unwrap_err();
+        assert!(err.to_string().contains("64 hex"), "clear error: {err}");
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn load_beside_config_rejects_bad_agent_name() {
+        let root = scratch_dir("beside-bad-name");
+        let installer_dir = root.join("bin");
+        fs::create_dir_all(&installer_dir).unwrap();
+        fs::write(
+            installer_dir.join(CONFIG_FILE),
+            "hub_token = \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"\nagent_name = \"jeff smith\"\n",
+        )
+        .unwrap();
+        let err = load_beside_config(&installer_dir).unwrap_err();
+        assert!(
+            err.to_string().contains("letters, digits"),
+            "clear error: {err}"
+        );
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn beside_config_installed_fresh_only_existing_kept() {
+        // The 5.8 installer requirement: a beside config is installed on
+        // a fresh install only; an existing config stays byte-identical
+        // even with a beside config present.
+        let root = scratch_dir("beside-fresh-only");
+        let cfg = root.join("config");
+        let beside = "hub_token = \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"\nagent_name = \"jeff\"\n";
+        let config_text =
+            resolve_config_text(Some(beside), EMBEDDED_CONFIG_TEMPLATE, "", "john", false);
+        let outcome = ensure_config(&cfg, &config_text).unwrap();
+        assert!(matches!(outcome, ConfigOutcome::Created(_)));
+        let path = cfg.join(CONFIG_FILE);
+        assert_eq!(fs::read_to_string(&path).unwrap(), beside);
+        // Second install with a DIFFERENT beside config keeps the file.
+        let other = "hub_token = \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\nagent_name = \"alice\"\n";
+        let other_text =
+            resolve_config_text(Some(other), EMBEDDED_CONFIG_TEMPLATE, "", "john", false);
+        let outcome = ensure_config(&cfg, &other_text).unwrap();
+        assert!(matches!(outcome, ConfigOutcome::KeptExisting(_)));
+        assert_eq!(fs::read_to_string(&path).unwrap(), beside);
         fs::remove_dir_all(&root).unwrap();
     }
 
