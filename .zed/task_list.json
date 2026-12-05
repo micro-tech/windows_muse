@@ -244,6 +244,42 @@
           "details": "On the KVM (John's hands): set the admin creds in /etc/chat-hub/config.toml (hash-password CLI), restart the hub, confirm the login page loads at chat.micro-tech.xyz. Log in, add user 'jeff' (revoke the throwaway afterwards if this is only a drill, or keep it for the real send — decide before running). On the ASUS: run the build script for jeff, inspect the zip (config has Jeff's key + agent_name 'jeff', no token value in any script output or log), then a scratch install from the package (non-default dir) and confirm: hub connects and chat rooms work; a `to:'jeff'` command runs only on that install; a `to:'john'` command is ignored there; a plain `!` command from cobble-jr does NOT run (allowed_senders empty); reinstall keeps the existing config untouched. Only after all of that passes is a package ready to send to Jeff."
         }
       ]
+    },
+    {
+      "id": 6,
+      "title": "Show the app version number in the Windows app UI",
+      "description": "Add a version number to the Muse Windows app so John and Jeff can tell which build they are running. The version is 0.1.0 today (src-tauri/Cargo.toml and src-tauri/tauri.conf.json agree); display it in the UI from that single source of truth. Exact placement (header, settings, or about) is for the build step — header next to the title is the natural spot. Filed Dec 4 at John's request; build deferred to the next windows_muse work session.",
+      "status": "pending",
+      "dependencies": [],
+      "priority": "low",
+      "details": "Read the version from the package version (Cargo.toml) or tauri.conf.json version — one source, no second hardcoded copy. Show it somewhere visible in the app chrome (header next to the title is the natural spot; settings/about is acceptable if the header is crowded). It must update automatically when the package version is bumped — no manual string to keep in sync. The installer does not need to change unless the version display needs it.",
+      "testStrategy": "Sandbox: cargo test for the affected crates as applicable plus task-list JSON validation. ASUS: install the built app and confirm the version shown matches the package version in Cargo.toml.",
+      "subtasks": [
+        {
+          "id": "6.1",
+          "status": "pending",
+          "title": "Error checking: missing or malformed version never crashes or blanks the UI — fall back to a placeholder",
+          "details": "If the version string cannot be read or is empty, the UI shows a placeholder (for example version unknown) and the app still starts. No panic, no blank header."
+        },
+        {
+          "id": "6.2",
+          "status": "pending",
+          "title": "Cargo test coverage: displayed version matches the package version",
+          "details": "A test asserts the version shown in the UI comes from the single source (Cargo.toml / tauri.conf.json) and matches it exactly, so a bump cannot silently drift."
+        },
+        {
+          "id": "6.3",
+          "status": "pending",
+          "title": "Documentation: version scheme and where it is shown",
+          "details": "README notes the version scheme (SemVer, single source in Cargo.toml / tauri.conf.json) and where the version appears in the UI, so a future bump is one edit."
+        },
+        {
+          "id": "6.4",
+          "status": "pending",
+          "title": "Build: display the version in the app UI",
+          "details": "Wire the package version into the UI (header next to the title preferred) and verify it renders in the sandbox check plus the ASUS install."
+        }
+      ]
     }
   ]
 }
