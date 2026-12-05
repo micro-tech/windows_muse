@@ -171,19 +171,31 @@
   });
 
   // --- Hub status. ---
+  // Shows which agent this install is running as, so a multi-user
+  // install can see its own name ("hub: watching as jeff"). The
+  // terminal header carries the name too; both fall back to the plain
+  // labels when no hub config is loaded.
   function renderHubStatus(status) {
     var dot = document.getElementById("hub-dot");
     var text = document.getElementById("hub-text");
+    var title = document.getElementById("terminal-title");
+    var name = status.agent_name || "";
     if (status.configured) {
       dot.className = "dot on";
       text.textContent = status.last_error
         ? "hub: " + status.last_error
-        : "hub: watching command room";
+        : name
+          ? "hub: watching as " + name
+          : "hub: watching command room";
+      if (name) {
+        title.textContent = "Terminal — " + name;
+      }
     } else {
       dot.className = "dot off";
       text.textContent = status.last_error
         ? "hub: " + status.last_error
         : "hub: not configured";
+      title.textContent = "Terminal";
     }
   }
 

@@ -6,7 +6,7 @@ A Tauri v2 (Rust) desktop app that wraps [muse.ai](https://muse.ai) for Windows 
 
 ```
 ┌──────────────────────────────────────────────────────┐
-│ Muse                    [A−] [———●———] [A+] [130%]  │  ← header: zoom control + hub status
+│ Muse                    [A−] [———●———] [A+] [130%]  │  ← header: zoom control + hub status (shows the install's agent name)
 ├──────────┬───────────────────────────────────────────┤
 │ Agents   │                                           │
 │ • Surveyor 1      idle                              │
@@ -16,7 +16,7 @@ A Tauri v2 (Rust) desktop app that wraps [muse.ai](https://muse.ai) for Windows 
 │ • Sapper 1        idle                              │
 │ • Artificer 1     idle                              │
 ├──────────┴───────────────────────────────────────────┤
-│ Terminal — ASUS                                      │
+│ Terminal — john                                      │
 │ PS> hostname                                         │  ← bottom terminal
 │ ...                                                  │
 └──────────────────────────────────────────────────────┘
@@ -123,7 +123,7 @@ The repo ships a small standalone Rust installer (`installer/`) that copies the 
    ```
 4. When the installer prompts for them, paste your hub token (masked; leave it blank to keep the placeholder and fill it in later) and confirm the agent name — this install's name on the chat hub, default `john`. The token and name are written into the fresh `config.toml` only; an existing config is never touched. A token change on an existing install is still a manual `config.toml` edit. The installer writes only a token YOU supply at install time, never a baked-in one. Restart the app after changing the config.
 
-Installing for someone else (e.g. Jeff): mint a hub token for them on the KVM (`token add <name>`, with the hub config so it lands in the real database), hand the token to them directly — never in chat — and they paste it at install time along with their agent name (e.g. `jeff`). Their install then answers only to its own name: `to:"jeff"` runs there, `to:"john"` is ignored. Remote terminal commands default to OFF for a non-`john` install (the installer asks, default No); with them off, nobody can run commands on that PC via the hub. If the token is left blank, the hub stays unconfigured but the crew pane still works (it reads the public feed, no token needed). A token that passes the installer's format check (64 hex chars) can still be rejected by the hub — that surfaces as a hub-status error on first app launch, not at install time.
+Installing for someone else (e.g. Jeff): mint a hub token for them on the KVM (`token add <name>`, with the hub config so it lands in the real database), hand the token to them directly — never in chat — and they paste it at install time along with their agent name (e.g. `jeff`). Their install then answers only to its own name: `to:"jeff"` runs there, `to:"john"` is ignored. Remote terminal commands default to OFF for a non-`john` install (the installer asks, default No); with them off, nobody can run commands on that PC via the hub. If the token is left blank, the hub stays unconfigured but the crew pane still works (it reads the public feed, no token needed). A token that passes the installer's format check (64 hex chars) can still be rejected by the hub — that surfaces as a hub-status error on first app launch, not at install time. For the pre-configured route — a zip with the token and name already in it, so Jeff just double-clicks the installer — see Per-user installer packages (V2) below.
 
 Flags:
 - `--silent` / `-s` — no prompts, defaults (install dir, both shortcuts, reinstall over an existing install).
@@ -135,12 +135,46 @@ Flags:
 
 To uninstall later: `muse-installer.exe --uninstall`, or Settings → Apps → Muse for Windows → Uninstall.
 
+## Per-user installer packages (V2)
+
+One install = one person = one terminal, addressed by name. John (agent `john`) and Jeff (agent `jeff`) each run their own install with their own hub token; a structured `!` command carrying a `to` field runs only on the install it names (`to:"jeff"` runs on Jeff's PC, `to:"john"` is ignored there), and a non-`john` install has `allowed_senders = []` by default, so nobody can run commands on it via the hub at all. The header shows which agent an install is running as (`hub: watching as jeff`), and the terminal header carries the name too. The muse.ai view is the installing user's own Muse — Jeff signs in with his own Facebook. The crew pane needs no token (public feed), so it works on every install.
+
+### Building a package: `New-UserPackage.ps1`
+
+John runs this on the ASUS, from the repo root. Name in, zip out:
+
+```
+.\New-UserPackage.ps1 -Name jeff
+```
+
+It prompts for the token (masked, never echoed — prefer the prompt over `-Key`, which stays in the shell history), builds the app (`cargo tauri build`) and the installer, writes a custom `config.toml` for that user (hub token + agent name, `allowed_senders = []` unless the name is `john`), and zips `muse-windows-app-<name>.zip` next to the script: installer exe + app exe + config.toml + README.txt. `-SkipBuild` re-packs the exes already in `target/release` without rebuilding.
+
+The key comes from the admin page (log in at `https://chat.micro-tech.xyz/admin.html`, add user, copy the token once) or from the KVM CLI (`chat-hub token add <name> --config /etc/chat-hub/config.toml` — always pass `--config`; without it the CLI writes a stray `./hub.db`). The script never mints a key itself; it only takes one as input. A malformed key (not 64 hex chars) is rejected before anything is written, and a missing exe fails the script before packaging. The staging dir (which holds the live token) is deleted when the script ends, even on failure.
+
+### Sending the zip
+
+The zip carries a LIVE bearer token for one person only. Send it over a private channel — never public, never in a group chat, never on a shared drive. If it is forwarded by mistake, revoke that user's token on the admin page and build a fresh package. The script and the installer never log, print, or echo a token.
+
+### Install precedence
+
+A `config.toml` sitting beside the installer exe is installed verbatim as the fresh config — it wins over the installer's token/name prompts (which are skipped when one is present) and over `--hub-token` / `--agent-name` in silent mode. The never-overwrite rule is unchanged: an existing config in `%APPDATA%\muse-windows-app` is kept verbatim, even when a beside-the-exe config is present. A beside config with a malformed token or agent name fails the installer before anything is written.
+
+### Jeff walkthrough (end to end)
+
+1. John logs into the admin page and adds user `jeff`, copies the token once. (Or mints it on the KVM CLI with `--config`.)
+2. On the ASUS: `.\New-UserPackage.ps1 -Name jeff`, paste the token at the prompt. Inspect the zip: `config.toml` holds Jeff's key and `agent_name = "jeff"`; no token value appears in any script output. Note the printed zip size and record it in the README's V2 section (the script prints it).
+3. Send `muse-windows-app-jeff.zip` to Jeff over a private channel.
+4. Jeff unzips it anywhere, double-clicks `muse-installer.exe`, and clicks through — no token to type, no settings to fill in.
+5. Jeff signs in to Muse with his own Facebook. The header reads `hub: watching as jeff`; the crew pane shows the crew; a `to:"jeff"` command from cobble-jr runs in his terminal, a `to:"john"` command is ignored, and a plain `!` command does not run (`allowed_senders` is empty).
+6. Reinstalling later keeps his existing config untouched.
+
 ## Project layout
 
 ```
 muse-windows-app/
   README.md
   config.example.toml      # hub config template (placeholder token only)
+  New-UserPackage.ps1      # per-user package build script (V2, ASUS PowerShell)
   installer/               # standalone Rust installer (muse-installer.exe, no admin)
     Cargo.toml
     src/main.rs
