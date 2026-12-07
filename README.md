@@ -32,6 +32,20 @@ muse.ai sends `X-Frame-Options: SAMEORIGIN` and CSP `frame-ancestors 'self'` (ve
 - **Agent commands:** Muse or a Muse sub-agent sends a command through the chat hub's `command` room (same as Helix's chat-command loop). The app's hub watcher polls the room, and on a message from an allowed sender (`cobble-jr`, `john`) starting with `!`, it runs the command in the bottom terminal and POSTs the output back to the room. Output is capped at ~7500 bytes (the hub caps messages at 8 KB).
 - **Safety:** agent commands go through an allowlist (`src-tauri/src/allowlist.rs`) — read-only / diagnostic commands only, starting from the Helix chat-command ASUS allowlist (`hostname`, `whoami`, `Get-Process`, `Get-Service`, `Get-ComputerInfo`, `systeminfo`) plus a few read-only basics. Any token containing a shell operator or quote (`; | & $ \` " ' < > ( ) { }`) is rejected before anything runs. Human-typed commands are not allowlisted.
 
+## Agent SSH sessions (task 7)
+
+An agent may request an interactive SSH session to the R630 by sending `!ssh cobble@bot <remote command>` in the hub `command` room. This is a separate path from one-shot agent commands — `ssh` is not on the one-shot allowlist and never runs through PowerShell.
+
+- **Scope:** known hosts only (`bot`, `192.168.1.168`, `100.84.56.110`), user `cobble` only, no agent-supplied ssh flags, no shell operators or quotes in any token, and a remote command is required (no bare login shell). Anything else is rejected before a popup exists.
+- **Per-session popup approval:** every session pops an approval card in the app showing the target host and the exact command. Nothing starts until John taps Approve. Deny, or no answer within `approval_timeout_secs` (default 120), means no session — it never auto-approves and there is no blanket or standing permission.
+- **Session:** the app spawns `ssh -tt` directly (key file, `BatchMode=yes`, `IdentitiesOnly=yes`), streams output into the bottom terminal, and posts the combined output back to the hub. While a session is live, terminal input routes into the session (`ssh>` prompt) and a Kill button in the terminal header ends it. Idle timeout (default 120s of no output/input) and max duration (default 900s) kill hung sessions. One session at a time.
+- **Logging:** every request is logged to `logs/ssh-sessions.log` in the app config directory (host, command, approval outcome, start/end, exit). Key material is never logged.
+- **Credential setup (John, on-machine):** key file on the ASUS. Generate it there, install only the public half on bot, verify manually once:
+  1. On the ASUS: `mkdir %APPDATA%\muse-windows-app\ssh` then `ssh-keygen -t ed25519 -f %APPDATA%\muse-windows-app\ssh\id_ed25519_bot` (no passphrase — the popup is the gate, and `BatchMode` cannot answer a passphrase prompt).
+  2. Copy the `.pub` file's contents into `~cobble/.ssh/authorized_keys` on bot (paste the public key only, never the private key, never in chat).
+  3. Verify once by hand from the ASUS: `ssh -i %APPDATA%\muse-windows-app\ssh\id_ed25519_bot cobble@bot hostname` and accept the host key if prompted.
+  4. Optional `[ssh]` section in `config.toml` overrides `key_path`, `approval_timeout_secs`, `idle_timeout_secs`, `max_session_secs` (see `config.example.toml`).
+
 ## Hub setup (agent commands)
 
 The watcher needs a hub token. It lives ONLY in an on-machine config file — never in the repo, never in chat.
@@ -193,6 +207,7 @@ muse-windows-app/
       crew.rs              # crew pane state + feed polling -> `crew-update` events
       crew_parse.rs        # feed parsing + row building, std-only (+ tests)
       terminal.rs          # run commands, stream output to the terminal
+      ssh.rs               # agent SSH sessions: scope, popup gate, timeouts (+ tests)
       hub.rs               # chat-hub watcher: `command` room only
 ```
 

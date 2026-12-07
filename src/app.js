@@ -209,6 +209,12 @@
   }
 
   // --- Terminal. ---
+  // While an agent SSH session is live (task 7), terminal input routes
+  // into the session instead of running as a human command.
+  var sshSessionActive = false;
+  var sshApprovalId = null;
+  var sshApprovalTimer = null;
+
   function runHumanCommand(command) {
     appendLine("PS> " + command, "line-cmd");
     if (!invoke) return;
@@ -225,7 +231,14 @@
       if (command) {
         history.push(command);
         historyIndex = history.length;
-        runHumanCommand(command);
+        if (sshSessionActive && invoke) {
+          appendLine("ssh> " + command, "line-cmd");
+          invoke("ssh_session_input", { line: command }).catch(function (err) {
+            appendLine("error: " + err, "line-stderr");
+          });
+        } else {
+          runHumanCommand(command);
+        }
       }
       input.value = "";
     } else if (event.key === "ArrowUp") {
@@ -281,10 +294,64 @@
     listen("crew-update", function (event) {
       renderAgents(event.payload);
     });
+    // Per-session SSH approval popup (task 7): show host + exact
+    // command; Approve/Deny answer by id; unanswered hides itself at
+    // expiry and the backend starts nothing.
+    listen("ssh-approval-request", function (event) {
+      var payload = event.payload;
+      sshApprovalId = payload.id;
+      document.getElementById("ssh-approval-detail").textContent =
+        payload.command;
+      document.getElementById("ssh-approval-expiry").textContent =
+        "Target " + payload.user + "@" + payload.host +
+        " — expires in " + payload.expires_in_secs +
+        "s. No answer means no session.";
+      document.getElementById("ssh-approval").hidden = false;
+      if (sshApprovalTimer) clearTimeout(sshApprovalTimer);
+      sshApprovalTimer = setTimeout(function () {
+        document.getElementById("ssh-approval").hidden = true;
+        sshApprovalId = null;
+      }, payload.expires_in_secs * 1000);
+    });
+    listen("ssh-session-state", function (event) {
+      sshSessionActive = !!event.payload.active;
+      document.getElementById("ssh-kill").hidden = !sshSessionActive;
+      document.getElementById("terminal-prompt").textContent =
+        sshSessionActive ? "ssh>" : "PS>";
+    });
     listen("app-ready", function () {
       sendMuseRect();
     });
   }
+
+  function answerSshApproval(approved) {
+    document.getElementById("ssh-approval").hidden = true;
+    if (sshApprovalTimer) clearTimeout(sshApprovalTimer);
+    if (invoke && sshApprovalId !== null) {
+      invoke("respond_ssh_approval", {
+        id: sshApprovalId,
+        approved: approved,
+      }).catch(function (err) {
+        appendLine("error: " + err, "line-stderr");
+      });
+    }
+    sshApprovalId = null;
+  }
+  document
+    .getElementById("ssh-approve")
+    .addEventListener("click", function () {
+      answerSshApproval(true);
+    });
+  document.getElementById("ssh-deny").addEventListener("click", function () {
+    answerSshApproval(false);
+  });
+  document.getElementById("ssh-kill").addEventListener("click", function () {
+    if (invoke) {
+      invoke("kill_ssh_session").catch(function (err) {
+        appendLine("error: " + err, "line-stderr");
+      });
+    }
+  });
 
   // --- Startup. ---
   if (!tauri) {

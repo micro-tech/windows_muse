@@ -146,3 +146,37 @@ body {
   flex: 1; background: transparent; border: none; outline: none;
   color: #d4d4d4; font-family: "Cascadia Mono", Consolas, monospace; font-size: 13px;
 }
+
+/* --- SSH session approval popup + kill button (task 7) --- */
+#ssh-kill {
+  margin-left: auto;
+  background: #5a1d1d; color: #f4c7c3; border: 1px solid #a33;
+  border-radius: 4px; padding: 2px 10px; cursor: pointer; font-size: 12px;
+}
+#ssh-kill:hover { background: #7a2626; }
+#ssh-approval {
+  position: fixed; inset: 0; z-index: 100;
+  display: flex; align-items: center; justify-content: center;
+  background: rgba(0, 0, 0, 0.6);
+}
+#ssh-approval[hidden] { display: none; }
+#ssh-approval-card {
+  background: #252526; border: 1px solid #a33; border-radius: 8px;
+  padding: 20px 24px; max-width: 520px; width: calc(100% - 48px);
+  box-shadow: 0 8px 32px rgba(0, 0, 0, 0.7);
+}
+#ssh-approval-card h2 { font-size: 16px; color: #fff; margin-bottom: 12px; }
+#ssh-approval-detail {
+  font-family: "Cascadia Mono", Consolas, monospace; font-size: 13px;
+  color: #4ec9b0; white-space: pre-wrap; word-break: break-all;
+  margin-bottom: 8px;
+}
+#ssh-approval-expiry { font-size: 12px; color: #999; margin-bottom: 16px; }
+#ssh-approval-buttons { display: flex; gap: 12px; justify-content: flex-end; }
+#ssh-approval-buttons button {
+  border-radius: 4px; padding: 6px 16px; cursor: pointer; font-size: 13px;
+}
+#ssh-approve { background: #1d5a2a; color: #d3f4d8; border: 1px solid #2e8b47; }
+#ssh-approve:hover { background: #26703a; }
+#ssh-deny { background: #3c3c3c; color: #d4d4d4; border: 1px solid #555; }
+#ssh-deny:hover { background: #4a4a4a; }

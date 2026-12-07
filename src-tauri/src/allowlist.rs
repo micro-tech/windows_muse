@@ -40,6 +40,13 @@ const FORBIDDEN_CHARS: &[char] = &[
     ';', '|', '&', '$', '`', '"', '\'', '<', '>', '(', ')', '{', '}', '\n', '\r',
 ];
 
+/// First forbidden character in a token, if any. Shared with the SSH
+/// session parser (`ssh.rs`) so both agent paths reject the same shell
+/// operators and quoting characters.
+pub fn token_has_forbidden_char(token: &str) -> Option<char> {
+    token.chars().find(|c| FORBIDDEN_CHARS.contains(c))
+}
+
 /// The outcome of checking an agent-invoked command.
 #[derive(Debug, PartialEq, Eq)]
 pub enum AllowlistDecision {
@@ -73,7 +80,7 @@ pub fn check_agent_command(command: &str) -> AllowlistDecision {
     }
 
     for token in &tokens {
-        if let Some(bad) = token.chars().find(|c| FORBIDDEN_CHARS.contains(c)) {
+        if let Some(bad) = token_has_forbidden_char(token) {
             return AllowlistDecision::Rejected {
                 reason: format!("token '{}' contains forbidden character '{}'", token, bad),
             };

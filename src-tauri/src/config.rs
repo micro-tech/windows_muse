@@ -41,6 +41,57 @@ pub struct HubConfig {
     /// when a tool call addresses it by name.
     #[serde(default)]
     pub mcp: McpConfig,
+    /// Agent SSH session settings (`[ssh]` section, task 7). Default:
+    /// key file under the app config dir, popup/session timeouts as
+    /// documented on [`SshConfig`].
+    #[serde(default)]
+    pub ssh: SshConfig,
+}
+
+/// Agent SSH session configuration (the `[ssh]` section of
+/// `config.toml`, task 7). Credential route: key file on the ASUS —
+/// this only ever names a key PATH; key material never enters config,
+/// code, logs, or chat.
+#[derive(Debug, Clone, Deserialize)]
+pub struct SshConfig {
+    /// Path to the private key file on this machine. Default:
+    /// `<app config dir>/ssh/id_ed25519_bot`.
+    #[serde(default)]
+    pub key_path: Option<String>,
+    /// Seconds the per-session approval popup waits before expiring
+    /// (unanswered = no session, never auto-approve). Default 120.
+    #[serde(default = "default_ssh_approval_timeout_secs")]
+    pub approval_timeout_secs: u64,
+    /// Seconds of no output and no input before a session is killed
+    /// as hung. Default 120.
+    #[serde(default = "default_ssh_idle_timeout_secs")]
+    pub idle_timeout_secs: u64,
+    /// Hard cap on one session's total duration, seconds. Default 900.
+    #[serde(default = "default_ssh_max_session_secs")]
+    pub max_session_secs: u64,
+}
+
+fn default_ssh_approval_timeout_secs() -> u64 {
+    120
+}
+
+fn default_ssh_idle_timeout_secs() -> u64 {
+    120
+}
+
+fn default_ssh_max_session_secs() -> u64 {
+    900
+}
+
+impl Default for SshConfig {
+    fn default() -> Self {
+        Self {
+            key_path: None,
+            approval_timeout_secs: default_ssh_approval_timeout_secs(),
+            idle_timeout_secs: default_ssh_idle_timeout_secs(),
+            max_session_secs: default_ssh_max_session_secs(),
+        }
+    }
 }
 
 fn default_allowed_senders() -> Vec<String> {

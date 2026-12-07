@@ -280,6 +280,72 @@
           "details": "Wire the package version into the UI (header next to the title preferred) and verify it renders in the sandbox check plus the ASUS install."
         }
       ]
+    },
+    {
+      "id": 7,
+      "title": "Interactive SSH sessions in the bottom terminal, agent-invoked (per-session popup approval)",
+      "description": "Let Cobble jr open an interactive SSH session to the R630 (host bot) from the app's bottom terminal, so the agent can run commands on the R630 through the ASUS. The human path already allows John to type ssh himself; this task is the AGENT path only. The agent path today is one-shot and non-interactive (powershell.exe -NoProfile -NonInteractive), with a read-only allowlist that has no ssh — so this needs a persistent session mode, a scoped allowlist entry, credential handling, and a per-session popup approval John OKs before any session starts. Filed Dec 6 at John's request.",
+      "status": "in_progress",
+      "dependencies": [],
+      "priority": "medium",
+      "details": "Current flow (verified Dec 6 from the code): the bottom terminal has two command sources. Human-typed commands (John at the keyboard, source human) run unrestricted. Agent-invoked commands arrive from the chat hub command room via the watcher in src-tauri/src/hub.rs (start_hub_watcher, line 81) and run through run_agent_command_capture in src-tauri/src/terminal.rs (line 221) as one-shot PowerShell: powershell.exe -NoProfile -NonInteractive -Command <cmd> (terminal.rs line 67). Output streams back to the terminal and is posted to the hub. The allowlist in src-tauri/src/allowlist.rs (ALLOWED_COMMANDS, line 15) is read-only/diagnostic only: hostname, whoami, get-process, get-service, get-computerinfo, systeminfo, get-date, get-childitem, dir, echo, ping, ipconfig, tasklist. No ssh, no state changes, no shell operators or quotes in any token. The executor has no timeout (hub.rs notes this). The terminal UI is in src/app.js (terminal scrollback/input, run_terminal_command with source human).\n\nWhy one-shot cannot do SSH: an SSH session needs an interactive, persistent session with prompts and a live connection; the agent path is built to never hang waiting on input. So this task adds a session mode (ConPTY/PTY) alongside the one-shot path — the one-shot path stays as-is for everything else, and SSH sessions are opt-in per session and scoped.\n\nScoping decision (John, Dec 6 — recorded, not open): every agent-invoked SSH session requires a PER-SESSION popup approval in the app that John OKs before the session starts. No blanket approval, no auto-approve, no standing permission. The popup shows the target host and what will run before he approves — same spirit as the approval-card pattern (one tap to approve; an unanswered popup expires and the session never starts, it never auto-approves).\n\nCredential facts: the hatch SSH key is in the Proxmox host root authorized_keys, NOT on bot's cobble user, and no key for this exists on the ASUS yet. Target host is bot — the R630 Helix box (tailnet 100.84.56.110, LAN 192.168.1.168). Never paste keys in chat, never hardcode a key or password in the repo. The credential route (key file on the ASUS, SSH agent forwarding, or prompt-at-session-start) is decided in subtask 7.4 — John's call, with a recommendation from the Ranger.\n\nAlternative considered and rejected: blanket-approve ssh to bot once and reuse it — rejected by John's per-session requirement. Also rejected: adding ssh to the allowlist with no popup — that would break the allowlist's read-only rule and turn the agent path into a general shell, which the safety subtask forbids.",
+      "testStrategy": "Sandbox: cargo test for the affected crates as applicable plus task-list JSON validation. The sandbox cannot compile the Tauri app (no GTK3) and cannot run Windows tests — the ASUS build is the real verification. ASUS: install the built app; from the hub, ask Cobble jr to open an SSH session to bot and confirm (a) the popup appears showing host and command, (b) the session does NOT start until John taps OK, (c) an unanswered popup expires with no session, (d) the session runs and streams output, (e) a hung session is killed by the timeout, (f) every session is logged, (g) one-shot agent commands are unchanged.",
+      "subtasks": [
+        {
+          "id": "7.1",
+          "status": "done",
+          "title": "Survey: map the terminal + hub-watcher + allowlist flow end to end",
+          "details": "Read terminal.rs (run_terminal_command_streaming line 181, run_agent_command_capture line 221), hub.rs (start_hub_watcher line 81, timeout handling around line 413), allowlist.rs (ALLOWED_COMMANDS line 15, check_agent_command line 58), and the terminal UI in src/app.js. Record the exact path an agent command takes from the hub command room to the terminal and back, and where a session mode and a popup approval hook in. No code changes in this subtask."
+        },
+        {
+          "id": "7.2",
+          "status": "done",
+          "title": "Design + build: interactive session mode for the terminal (ConPTY/PTY, streaming)",
+          "details": "Add a persistent session mode alongside the one-shot path: a ConPTY/PTY-backed session with input/output streaming into the bottom terminal, session start/stop, and output posted back to the hub. The one-shot agent path stays exactly as-is for every non-SSH command. SSH sessions are opt-in per session and scoped to the approved target host. A session must be killable from the UI as well as by the timeout (7.5)."
+        },
+        {
+          "id": "7.3",
+          "status": "done",
+          "title": "Allowlist: add ssh, scoped behind a per-session popup approval",
+          "details": "Add ssh to the agent allowlist in src-tauri/src/allowlist.rs in a scoped form only: allowed ONLY to known hosts (bot / the R630) AND ONLY behind a per-session popup approval. The popup is a new UI element in the app: it shows the target host and the command that will run, John taps OK to start the session, and an unanswered popup expires — it never auto-approves and there is no blanket or standing permission. Record the exact scoping (host list, popup text, expiry) in the code and the docs. Do not leave the scoping open."
+        },
+        {
+          "id": "7.4",
+          "status": "done",
+          "title": "Key/password handling: decide and wire the SSH credential route for the ASUS",
+          "details": "Decide how the SSH credential reaches the ASUS — key file on the ASUS (OpenSSH key, passphrase-protected, stored in the on-machine config, never in the repo), SSH agent forwarding, or prompt-at-session-start — and wire the chosen route. Facts: the hatch key is in the Proxmox host root authorized_keys, NOT on bot's cobble user, and no key for this exists on the ASUS yet, so some setup on John's side is expected (add a key for bot's cobble user and/or place it on the ASUS). Never paste keys in chat, never hardcode a key or password in the repo. This decision is John's call; the Ranger brings a recommendation."
+        },
+        {
+          "id": "7.5",
+          "status": "done",
+          "title": "Timeout/kill handling for hung sessions",
+          "details": "Sessions need a timeout and a kill path — the executor has none today (hub.rs notes this). A session that produces no output and takes no input for the timeout window is killed and reported; John can also kill a session from the terminal UI. A killed session must not strand a child process (ssh or powershell) and must not leave the hub watcher hung."
+        },
+        {
+          "id": "7.6",
+          "status": "done",
+          "title": "Safety: the agent path must not become a general shell",
+          "details": "Every agent-invoked session is logged (host, command, start/end, who approved), scoped to the approved host, and gated by the per-session popup — no path that lets an agent run an arbitrary shell on the ASUS or reach other hosts. The human-typed path is unchanged and unrestricted. Re-check the allowlist invariants after the build: no shell operators or quotes smuggled through any token, one-shot commands still read-only."
+        },
+        {
+          "id": "7.7",
+          "status": "done",
+          "title": "Error checking: rejected or failed sessions fail closed and loud",
+          "details": "A rejected command, an expired popup, a failed SSH connection, or a killed session reports the failure in the terminal and back to the hub instead of failing silently. Nothing starts without approval, and a failed approval never retries on its own."
+        },
+        {
+          "id": "7.8",
+          "status": "in_progress",
+          "title": "Cargo test coverage: allowlist scoping, popup gating, and timeout",
+          "details": "Tests assert: ssh is rejected without a popup approval; ssh to an unlisted host is rejected; an expired popup starts no session; a hung session is killed by the timeout; one-shot agent commands are unchanged by the session mode."
+        },
+        {
+          "id": "7.9",
+          "status": "done",
+          "title": "Documentation: session mode, popup approval, and credential setup",
+          "details": "README documents the session mode, the per-session popup approval (what it shows, expiry, no standing permission), the credential setup John must do on the ASUS/bot, and the safety rules — so a future change cannot silently widen the agent path."
+        }
+      ]
     }
   ]
 }
