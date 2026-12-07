@@ -46,6 +46,7 @@
     <div id="terminal-header">
       <span id="terminal-title">Terminal</span>
       <span id="terminal-hint">Type a command, or watch agent commands run here (tagged [agent]).</span>
+      <button id="ssh-kill" title="Kill the live agent SSH session" hidden>Kill SSH session</button>
     </div>
     <div id="terminal-scrollback" aria-live="polite"></div>
     <div id="terminal-input-row">
@@ -54,6 +55,21 @@
              placeholder="hostname" />
     </div>
   </section>
+
+  <!-- Per-session SSH approval popup (task 7). Hidden until the Rust
+       backend emits ssh-approval-request; unanswered = expired = no
+       session. There is no standing permission. -->
+  <div id="ssh-approval" hidden role="alertdialog" aria-labelledby="ssh-approval-title">
+    <div id="ssh-approval-card">
+      <h2 id="ssh-approval-title">Agent SSH session request</h2>
+      <p id="ssh-approval-detail"></p>
+      <p id="ssh-approval-expiry"></p>
+      <div id="ssh-approval-buttons">
+        <button id="ssh-approve">Approve session</button>
+        <button id="ssh-deny">Deny</button>
+      </div>
+    </div>
+  </div>
 
   <script src="app.js"></script>
 </body>

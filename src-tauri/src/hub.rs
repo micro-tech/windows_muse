@@ -300,7 +300,7 @@ fn handle_agent_command(
             return;
         }
     }
-    let reply = agent_command_reply(app, command);
+    let reply = agent_command_reply(app, config, command);
     post_agent_reply(client, config, app, &reply);
 }
 
@@ -525,18 +525,32 @@ fn chunk_text(text: &str, max_bytes: usize) -> Vec<&str> {
 /// The `$` line echoes what actually ran: the extracted command for a
 /// JSON command, the raw text otherwise (and for a dispatch rejection,
 /// the raw text, so the sender can see what was rejected).
-fn agent_command_reply(app: &AppHandle, command: &str) -> String {
+fn agent_command_reply(app: &AppHandle, config: &HubConfig, command: &str) -> String {
     match resolve_agent_command(command) {
-        Ok((to_run, timeout)) => match run_agent_command_timed(app, &to_run, timeout) {
-            AgentRun::Done(output) => format!("$ {}\n{}", to_run, output),
-            // The capture's Err already reads "rejected: ..." — post it
-            // as-is. (The old code prepended a second "rejected: " here.)
-            AgentRun::Rejected(msg) => format!("$ {}\n{}", to_run, msg),
-            AgentRun::TimedOut(secs) => format!(
-                "$ {}\ntimed out after {}s (command still running)",
-                to_run, secs
-            ),
-        },
+        Ok((to_run, timeout)) => {
+            // Task 7: an ssh invocation is an interactive session
+            // request, never a one-shot command. It is scoped to known
+            // hosts and gated by the per-session popup in ssh.rs; the
+            // one-shot allowlist still rejects ssh outright, so there
+            // is no path around the popup. The envelope `time` budget
+            // does not apply here — the session has its own idle/max
+            // timeouts from config.
+            match crate::ssh::run_agent_ssh_capture(app, &to_run, &config.ssh, MAX_POST_BYTES) {
+                Ok(Some(output)) => return format!("$ {}\n{}", to_run, output),
+                Ok(None) => {}
+                Err(msg) => return format!("$ {}\n{}", to_run, msg),
+            }
+            match run_agent_command_timed(app, &to_run, timeout) {
+                AgentRun::Done(output) => format!("$ {}\n{}", to_run, output),
+                // The capture's Err already reads "rejected: ..." — post it
+                // as-is. (The old code prepended a second "rejected: " here.)
+                AgentRun::Rejected(msg) => format!("$ {}\n{}", to_run, msg),
+                AgentRun::TimedOut(secs) => format!(
+                    "$ {}\ntimed out after {}s (command still running)",
+                    to_run, secs
+                ),
+            }
+        }
         Err(reason) => format!("$ {}\nrejected: {}", command, reason),
     }
 }

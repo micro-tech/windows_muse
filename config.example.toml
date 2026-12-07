@@ -45,3 +45,16 @@ allowed_senders = ["cobble-jr", "john"]
 # command = "C:\\tools\\fs-mcp.exe"
 # args = []
 # read_tools = ["read_file", "list_dir"]
+
+# Agent SSH sessions (task 7). An agent may request `!ssh cobble@bot
+# <remote command>` in the hub command room; every session needs a
+# per-session popup approval in the app (no standing permission).
+# Credential route: key file on this machine. Generate it here:
+#   ssh-keygen -t ed25519 -f %APPDATA%\muse-windows-app\ssh\id_ed25519_bot
+# and install ONLY the .pub half into ~cobble/.ssh/authorized_keys on
+# bot. Never commit or paste the private key. All keys optional:
+# [ssh]
+# key_path = "C:\\Users\\johnm\\AppData\\Roaming\\muse-windows-app\\ssh\\id_ed25519_bot"
+# approval_timeout_secs = 120
+# idle_timeout_secs = 120
+# max_session_secs = 900

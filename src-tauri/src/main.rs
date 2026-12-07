@@ -28,6 +28,7 @@ mod crew;
 mod crew_parse;
 mod hub;
 mod mcp;
+mod ssh;
 mod terminal;
 
 use config::{clamp_zoom, load_settings, save_settings};
@@ -129,6 +130,28 @@ fn run_terminal_command(
     run_terminal_command_streaming(app, command, source)
 }
 
+/// Answer a per-session SSH approval popup (task 7). `approved: false`
+/// or no answer before expiry means no session starts — there is no
+/// standing permission to fall back on.
+#[tauri::command]
+fn respond_ssh_approval(id: u64, approved: bool) -> bool {
+    ssh::respond_ssh_approval(id, approved)
+}
+
+/// Kill the live agent SSH session from the terminal header.
+#[tauri::command]
+fn kill_ssh_session() -> bool {
+    ssh::kill_active_session()
+}
+
+/// Route a line of terminal input into the live SSH session. Returns
+/// false when no session is active, so the shell can run it as a
+/// normal human command instead.
+#[tauri::command]
+fn ssh_session_input(line: String) -> bool {
+    ssh::send_session_input(line)
+}
+
 /// Hub watcher status for the UI (configured? last error? running as?).
 #[tauri::command]
 fn get_hub_status(state: tauri::State<'_, HubStatusState>) -> HubStatus {
@@ -162,6 +185,9 @@ fn main() {
             approval_sound::set_approval_sound,
             approval_sound::get_approval_sound,
             run_terminal_command,
+            respond_ssh_approval,
+            kill_ssh_session,
+            ssh_session_input,
             get_hub_status,
         ])
         .setup(|app| {
