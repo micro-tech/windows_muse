@@ -346,6 +346,24 @@
           "details": "README documents the session mode, the per-session popup approval (what it shows, expiry, no standing permission), the credential setup John must do on the ASUS/bot, and the safety rules — so a future change cannot silently widen the agent path."
         }
       ]
+    }    ,
+    {
+      "id": 8,
+      "title": "SSH batch mode (one popup, many commands) + hub watcher replay/error fixes",
+      "description": "John approved batch mode Dec 8: several remote SSH commands in one request under ONE approval popup listing every command, sequential run, stop on failure. Same night live-found hub watcher bugs: repeated hub GET failures flashing in the top bar, and old SSH commands replaying after failures/restarts (John approved duplicates). Fix with durable cursor/dedupe, backoff, transient-error suppression, and persistent hub error logging. Nano/interactive agent stdin investigated honestly.",
+      "status": "in_progress",
+      "dependencies": [7],
+      "priority": "high",
+      "details": "Batch syntax: plain multiline hub message starting ssh-batch cobble@bot then one remote command per line, or JSON envelope how=ssh-batch with target and commands array. Same scope validation per command (known hosts, cobble only, no flags/operators/quotes), cap 10 commands. One popup lists every command numbered; deny/expire runs none; sequential ssh sessions; stop on first failure (nonzero exit, timeout/kill, spawn failure); per-command boundaries in terminal and hub reply. Single ssh path preserved. Nano: agent stdin into a live session is NOT built - the watcher thread blocks for the whole session so follow-up hub input cannot arrive, and a TUI editor needs raw control bytes/terminal size the line-based piped session does not carry; documented in README. Hub watcher: durable cursor file in app config dir, cursor saved before handling each message (at-most-once, no replay after restart/failed poll), first-run seed from /api/rooms newest id instead of a 50-message page, exponential backoff 5s to 60s cap, single transient failure suppressed in UI, errors logged to logs/hub-watcher.log.",
+      "testStrategy": "Sandbox: node --check src/app.js, task-list JSON valid, cargo check and cargo test --no-run for x86_64-pc-windows-gnu (tests compile; no Windows runner). ASUS drill pending: batch popup lists all commands, approve runs sequentially, failure stops batch, deny runs none, hub error does not flash on one failure, restart does not replay old commands.",
+      "subtasks": [
+        {"id": "8.1", "status": "done", "title": "Build: SSH batch parse/validate, one popup, sequential stop-on-failure run"},
+        {"id": "8.2", "status": "done", "title": "Build: hub durable cursor/dedupe, backoff, transient suppression, error log"},
+        {"id": "8.3", "status": "done", "title": "error checking: invalid batch, deny/expire, failure stop, corrupt cursor, hub GET failure"},
+        {"id": "8.4", "status": "done", "title": "cargo test coverage: batch parsing, stop-on-failure, dedupe, cursor persistence, backoff"},
+        {"id": "8.5", "status": "done", "title": "documentation: batch syntax, nano limits, hub cursor/log behavior in README"},
+        {"id": "8.6", "status": "pending", "title": "ASUS live drill: batch approve/deny/failure, no replay after restart, no error flash"}
+      ]
     }
   ]
 }
