@@ -2,6 +2,10 @@
 
 A Tauri v2 (Rust) desktop app that wraps [muse.ai](https://muse.ai) for Windows — built because reading the web app meant running the browser at 130% zoom. It is a window plus a font control, not new Muse features: the main view is muse.ai itself, with two additions John asked for — a left pane showing sub-agents (grok-cli's layout, with a little spinner on any agent that is working) and a terminal pane along the bottom that Muse or a Muse sub-agent can run commands in.
 
+## Version
+
+The header shows the app version next to the Muse brand, e.g. `v0.1.0 (c3c73a0)` — SemVer from the Cargo package version in `src-tauri/Cargo.toml` (mirrored in `src-tauri/tauri.conf.json`), plus the short git commit stamped at build time so two builds of the same version can be told apart. Bumping the version is one edit in `Cargo.toml` (keep `tauri.conf.json` in step); the UI reads it from the package, never a hardcoded copy. If the version cannot be read, the header shows `version unknown` instead of blanking.
+
 ## Layout
 
 ```

@@ -43,6 +43,23 @@
     });
   }
 
+  // --- App version (task 6). ---
+  // Header stamp from the Rust package version (+ build commit), so a
+  // new build is distinguishable from an old one at a glance. Any
+  // failure leaves the placeholder — never a blank header.
+  function loadAppVersion() {
+    if (!invoke) return;
+    invoke("get_app_version")
+      .then(function (version) {
+        if (version) {
+          document.getElementById("app-version").textContent = version;
+        }
+      })
+      .catch(function (err) {
+        console.error("get_app_version failed:", err);
+      });
+  }
+
   // --- Agents pane (live crew feed — see README "Sub-agent pane"). ---
   // Initial load comes from get_agents; afterwards the Rust backend emits
   // a crew-update event after each feed poll.
@@ -360,6 +377,7 @@
       "line-stderr"
     );
   } else {
+    loadAppVersion();
     loadAgents();
     refreshFeedStatus();
     invoke("get_zoom").then(applyZoom).catch(function () {});
