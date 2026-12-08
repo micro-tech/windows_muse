@@ -789,4 +789,18 @@ mod tests {
         .expect("session runs");
         assert_eq!(outcome.end, SessionEnd::IdleTimeout);
     }
+
+    #[test]
+    fn approval_overlay_anchored_over_terminal_not_window_center() {
+        // GIVEN the shell stylesheet
+        let css = include_str!("../../src/styles.css");
+        // WHEN the approval overlay rule is read
+        let start = css.find("#ssh-approval {").expect("overlay rule exists");
+        let block = &css[start..css[start..].find('}').map(|i| start + i).unwrap()];
+        // THEN it anchors to the shell-owned terminal strip, never the
+        // window center the native Muse WebView covers:
+        assert!(block.contains("bottom: 0"), "overlay block: {block}");
+        assert!(block.contains("height: 220px"), "overlay block: {block}");
+        assert!(!block.contains("inset: 0"), "overlay block: {block}");
+    }
 }

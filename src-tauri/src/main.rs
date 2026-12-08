@@ -30,6 +30,7 @@ mod hub;
 mod mcp;
 mod ssh;
 mod terminal;
+mod version;
 
 use config::{clamp_zoom, load_settings, save_settings};
 use crew::{AgentRow, CrewFeedStatus, CrewState};
@@ -44,6 +45,14 @@ struct AppState {
     /// Kept so a resize can re-apply it; the shell re-sends it on layout
     /// changes anyway.
     muse_rect: Mutex<Option<(f64, f64, f64, f64)>>,
+}
+
+/// App version for the UI header (task 6): package version plus build
+/// commit when stamped, placeholder when unreadable. Lets John tell a
+/// new build from an old one at a glance.
+#[tauri::command]
+fn get_app_version() -> String {
+    version::display_version()
 }
 
 /// The sub-agent list the left pane renders.
@@ -177,6 +186,7 @@ fn main() {
         }))
         .manage(CrewState::default())
         .invoke_handler(tauri::generate_handler![
+            get_app_version,
             get_agents,
             get_crew_feed_status,
             set_muse_view_rect,
