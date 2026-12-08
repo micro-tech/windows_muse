@@ -24,6 +24,12 @@
 //!   the live session while one is active.
 //! - Every request is logged (host, command, approval outcome,
 //!   start/end, exit) to `logs/ssh-sessions.log` in the app config dir.
+//! - Batch mode (task 8): several remote commands in one request under
+//!   ONE popup listing every command; sequential, stop on failure.
+//!   Agent stdin into a live session (nano) is deliberately not built:
+//!   the hub watcher thread blocks for the whole session, so follow-up
+//!   input cannot arrive, and a TUI needs raw control bytes this
+//!   line-based piped session does not carry.
 
 use crate::allowlist::token_has_forbidden_char;
 use crate::config::{app_config_dir, SshConfig};
@@ -68,24 +74,52 @@ impl SshRequest {
     }
 }
 
-/// Parse an agent command as an SSH session request.
-///
-/// Returns `Ok(None)` when the command is not an ssh invocation at all
-/// (the caller falls through to the one-shot allowlist path),
-/// `Ok(Some(request))` for a scoped ssh request, and `Err(reason)` for
-/// an ssh invocation that must be rejected without a popup.
-pub fn parse_ssh_command(command: &str) -> Result<Option<SshRequest>, String> {
-    let tokens: Vec<&str> = command.trim().split_whitespace().collect();
-    if tokens.is_empty() || !tokens[0].eq_ignore_ascii_case("ssh") {
-        return Ok(None);
+/// Maximum remote commands in one batch approval.
+pub const MAX_BATCH_COMMANDS: usize = 10;
+
+/// A parsed, scoped SSH batch: one target, several remote commands,
+/// one approval popup listing every command exactly.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SshBatchRequest {
+    pub host: String,
+    pub user: String,
+    pub remote_commands: Vec<Vec<String>>,
+}
+
+impl SshBatchRequest {
+    pub fn requests(&self) -> Vec<SshRequest> {
+        self.remote_commands
+            .iter()
+            .map(|remote_command| SshRequest {
+                host: self.host.clone(),
+                user: self.user.clone(),
+                remote_command: remote_command.clone(),
+            })
+            .collect()
     }
-    // No agent-supplied ssh flags: the app builds the ssh argv itself
-    // (key path, BatchMode, timeouts). A flag token here could smuggle
-    // a different key, a proxy jump, or local forwarding past the popup.
-    if tokens.len() < 2 {
-        return Err("ssh needs a target host and a remote command".to_string());
+
+    /// Numbered list shown in the popup, terminal, and hub reply.
+    pub fn display_commands(&self) -> String {
+        let total = self.remote_commands.len();
+        self.requests()
+            .iter()
+            .enumerate()
+            .map(|(i, r)| format!("[{}/{}] {}", i + 1, total, r.display_command()))
+            .collect::<Vec<_>>()
+            .join("\n")
     }
-    let target = tokens[1];
+
+    fn log_summary(&self) -> String {
+        format!(
+            "ssh-batch {}@{} ({} commands)",
+            self.user,
+            self.host,
+            self.remote_commands.len()
+        )
+    }
+}
+
+fn validate_target(target: &str) -> Result<(String, String), String> {
     if target.starts_with('-') {
         return Err("ssh flags are not allowed; the app builds the ssh options".to_string());
     }
@@ -106,8 +140,12 @@ pub fn parse_ssh_command(command: &str) -> Result<Option<SshRequest>, String> {
             ALLOWED_SSH_HOSTS.join(", ")
         ));
     }
-    let remote_command: Vec<String> = tokens[2..].iter().map(|t| t.to_string()).collect();
-    if remote_command.is_empty() {
+    Ok((user.to_string(), host.to_string()))
+}
+
+fn parse_remote_command(text: &str) -> Result<Vec<String>, String> {
+    let tokens: Vec<String> = text.split_whitespace().map(|t| t.to_string()).collect();
+    if tokens.is_empty() {
         return Err(
             "ssh needs a remote command; a bare login shell is not an agent session".to_string(),
         );
@@ -120,9 +158,100 @@ pub fn parse_ssh_command(command: &str) -> Result<Option<SshRequest>, String> {
             ));
         }
     }
+    Ok(tokens)
+}
+
+fn finish_batch(target: &str, command_texts: Vec<String>) -> Result<SshBatchRequest, String> {
+    if command_texts.len() < 2 {
+        return Err("ssh-batch needs at least 2 remote commands".to_string());
+    }
+    if command_texts.len() > MAX_BATCH_COMMANDS {
+        return Err(format!(
+            "ssh-batch is capped at {} commands",
+            MAX_BATCH_COMMANDS
+        ));
+    }
+    let (user, host) = validate_target(target)?;
+    let mut remote_commands = Vec::new();
+    for text in &command_texts {
+        remote_commands.push(parse_remote_command(text)?);
+    }
+    Ok(SshBatchRequest {
+        host,
+        user,
+        remote_commands,
+    })
+}
+
+/// Parse an SSH batch request. Two forms, same validation:
+/// plain multiline (`ssh-batch cobble@bot` then one remote command per
+/// line) and JSON (`{"how":"ssh-batch","target":"cobble@bot",
+/// "commands":["hostname","uptime"]}`).
+/// `Ok(None)` = not a batch request; `Err` = reject, no popup.
+pub fn parse_ssh_batch_command(command: &str) -> Result<Option<SshBatchRequest>, String> {
+    let trimmed = command.trim();
+    if trimmed.starts_with('{') {
+        let Ok(json) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+            return Ok(None);
+        };
+        if json.get("how").and_then(|h| h.as_str()) != Some("ssh-batch") {
+            return Ok(None);
+        }
+        let Some(target) = json.get("target").and_then(|t| t.as_str()) else {
+            return Err("ssh-batch JSON needs a target string".to_string());
+        };
+        let Some(commands) = json.get("commands").and_then(|c| c.as_array()) else {
+            return Err("ssh-batch JSON needs a commands array".to_string());
+        };
+        let mut texts = Vec::new();
+        for entry in commands {
+            let Some(text) = entry.as_str() else {
+                return Err("ssh-batch commands must be strings".to_string());
+            };
+            texts.push(text.to_string());
+        }
+        return finish_batch(target, texts).map(Some);
+    }
+    let mut lines = trimmed.lines();
+    let Some(first) = lines.next() else {
+        return Ok(None);
+    };
+    let head: Vec<&str> = first.split_whitespace().collect();
+    if head.is_empty() || !head[0].eq_ignore_ascii_case("ssh-batch") {
+        return Ok(None);
+    }
+    if head.len() != 2 {
+        return Err("ssh-batch needs exactly one target: ssh-batch cobble@bot".to_string());
+    }
+    let texts: Vec<String> = lines
+        .map(|l| l.trim().to_string())
+        .filter(|l| !l.is_empty())
+        .collect();
+    finish_batch(head[1], texts).map(Some)
+}
+
+/// Parse an agent command as an SSH session request.
+///
+/// Returns `Ok(None)` when the command is not an ssh invocation at all
+/// (the caller falls through to the one-shot allowlist path),
+/// `Ok(Some(request))` for a scoped ssh request, and `Err(reason)` for
+/// an ssh invocation that must be rejected without a popup.
+pub fn parse_ssh_command(command: &str) -> Result<Option<SshRequest>, String> {
+    let tokens: Vec<&str> = command.trim().split_whitespace().collect();
+    if tokens.is_empty() || !tokens[0].eq_ignore_ascii_case("ssh") {
+        return Ok(None);
+    }
+    // No agent-supplied ssh flags: the app builds the ssh argv itself
+    // (key path, BatchMode, timeouts). A flag token here could smuggle
+    // a different key, a proxy jump, or local forwarding past the popup.
+    if tokens.len() < 2 {
+        return Err("ssh needs a target host and a remote command".to_string());
+    }
+    let (user, host) = validate_target(tokens[1])?;
+    let remote_command = parse_remote_command(&tokens[2..].join(" "))?;
     Ok(Some(SshRequest {
-        host: host.to_string(),
-        user: user.to_string(),
+        host,
+        user,
         remote_command,
     }))
 }
@@ -448,34 +577,18 @@ fn emit_line(app: &AppHandle, stream: &'static str, line: String) {
     );
 }
 
-/// Run one agent SSH session request end to end: parse/scope, popup
-/// approval, spawn, stream, log, return combined output for the hub.
-///
-/// `Ok(None)` means the command was not ssh at all (caller falls
-/// through to the one-shot path). `Err` is a rejection/failure message
-/// for the hub reply; nothing ran, or the session failed loud.
-pub fn run_agent_ssh_capture(
-    app: &AppHandle,
-    command: &str,
-    config: &SshConfig,
-    max_bytes: usize,
-) -> Result<Option<String>, String> {
-    let request = match parse_ssh_command(command)? {
-        Some(request) => request,
-        None => return Ok(None),
-    };
-    let display = request.display_command();
-
+fn ensure_not_busy(display: &str) -> Result<(), String> {
     // One live session at a time: a second request while one runs is
     // rejected loud instead of queueing behind an approval popup.
-    {
-        let busy = matches!(active_session().lock(), Ok(guard) if guard.is_some());
-        if busy {
-            log_session_event(&format!("rejected busy: {}", display));
-            return Err("rejected: an SSH session is already active".to_string());
-        }
+    let busy = matches!(active_session().lock(), Ok(guard) if guard.is_some());
+    if busy {
+        log_session_event(&format!("rejected busy: {}", display));
+        return Err("rejected: an SSH session is already active".to_string());
     }
+    Ok(())
+}
 
+fn ensure_key(app: &AppHandle, config: &SshConfig, display: &str) -> Result<PathBuf, String> {
     let Some(key_path) = resolve_key_path(config) else {
         return Err("rejected: no app config dir for the SSH key path".to_string());
     };
@@ -488,18 +601,28 @@ pub fn run_agent_ssh_capture(
         emit_line(app, "stderr", format!("[agent] {}", msg));
         return Err(msg);
     }
+    Ok(key_path)
+}
 
-    // Per-session popup approval. Nothing spawns before this returns
-    // Approved; denied/expired fail closed and loud.
+/// One popup approval for a single session or a whole batch. Nothing
+/// spawns before this returns Ok; denied/expired fail closed and loud.
+fn request_approval(
+    app: &AppHandle,
+    host: &str,
+    user: &str,
+    popup_command: &str,
+    log_display: &str,
+    config: &SshConfig,
+) -> Result<(), String> {
     let approval_timeout = Duration::from_secs(config.approval_timeout_secs.max(1));
     let (approval_id, approval_rx) = approval_gate().request();
     let _ = app.emit(
         "ssh-approval-request",
         SshApprovalRequest {
             id: approval_id,
-            host: request.host.clone(),
-            user: request.user.clone(),
-            command: display.clone(),
+            host: host.to_string(),
+            user: user.to_string(),
+            command: popup_command.to_string(),
             expires_in_secs: approval_timeout.as_secs(),
         },
     );
@@ -508,28 +631,37 @@ pub fn run_agent_ssh_capture(
         "stderr",
         format!(
             "[agent] SSH approval requested: {} (expires in {}s)",
-            display,
+            log_display,
             approval_timeout.as_secs()
         ),
     );
     match approval_gate().wait(approval_id, &approval_rx, approval_timeout) {
-        ApprovalOutcome::Approved => {}
+        ApprovalOutcome::Approved => Ok(()),
         ApprovalOutcome::Denied => {
-            log_session_event(&format!("denied: {}", display));
+            log_session_event(&format!("denied: {}", log_display));
             emit_line(app, "stderr", "[agent] SSH session denied".to_string());
-            return Err("rejected: SSH session denied at the popup".to_string());
+            Err("rejected: SSH session denied at the popup".to_string())
         }
         ApprovalOutcome::Expired => {
-            log_session_event(&format!("expired: {}", display));
+            log_session_event(&format!("expired: {}", log_display));
             emit_line(
                 app,
                 "stderr",
                 "[agent] SSH approval expired; no session started".to_string(),
             );
-            return Err("rejected: SSH approval expired; no session started".to_string());
+            Err("rejected: SSH approval expired; no session started".to_string())
         }
     }
+}
 
+/// Spawn one already-approved session and run it to completion.
+fn run_approved(
+    app: &AppHandle,
+    request: &SshRequest,
+    config: &SshConfig,
+    key_path: &PathBuf,
+) -> Result<SessionOutcome, String> {
+    let display = request.display_command();
     let mut cmd = Command::new("ssh");
     cmd.args([
         "-tt",
@@ -594,8 +726,7 @@ pub fn run_agent_ssh_capture(
             host: request.host.clone(),
         },
     );
-
-    match outcome {
+    match &outcome {
         Ok(outcome) => {
             log_session_event(&format!(
                 "end {} exit={:?}: {}",
@@ -612,6 +743,136 @@ pub fn run_agent_ssh_capture(
                     outcome.code.unwrap_or(-1)
                 ),
             );
+        }
+        Err(msg) => {
+            log_session_event(&format!("failed {}: {}", msg, display));
+            emit_line(
+                app,
+                "stderr",
+                format!("[agent] SSH session failed: {}", msg),
+            );
+        }
+    }
+    outcome
+}
+
+/// Run batch steps sequentially, stopping at the first failure
+/// (spawn error, nonzero exit, timeout/kill). Returns one result per
+/// attempted step; unattempted steps are absent, which is how the
+/// caller knows the batch stopped early.
+pub fn run_batch_sequence<F>(
+    requests: &[SshRequest],
+    mut runner: F,
+) -> Vec<Result<SessionOutcome, String>>
+where
+    F: FnMut(usize, &SshRequest) -> Result<SessionOutcome, String>,
+{
+    let mut results = Vec::new();
+    for (i, request) in requests.iter().enumerate() {
+        let result = runner(i, request);
+        let failed = match &result {
+            Ok(outcome) => outcome.end != SessionEnd::Exited || outcome.code != Some(0),
+            Err(_) => true,
+        };
+        results.push(result);
+        if failed {
+            break;
+        }
+    }
+    results
+}
+
+fn run_agent_ssh_batch(
+    app: &AppHandle,
+    batch: &SshBatchRequest,
+    config: &SshConfig,
+    max_bytes: usize,
+) -> Result<String, String> {
+    let summary = batch.log_summary();
+    ensure_not_busy(&summary)?;
+    let key_path = ensure_key(app, config, &summary)?;
+    request_approval(
+        app,
+        &batch.host,
+        &batch.user,
+        &batch.display_commands(),
+        &summary,
+        config,
+    )?;
+    let requests = batch.requests();
+    let total = requests.len();
+    let results = run_batch_sequence(&requests, |i, request| {
+        emit_line(
+            app,
+            "stderr",
+            format!(
+                "[agent] [{}/{}] {}",
+                i + 1,
+                total,
+                request.display_command()
+            ),
+        );
+        run_approved(app, request, config, &key_path)
+    });
+    let mut sections = Vec::new();
+    for (i, result) in results.iter().enumerate() {
+        let header = format!("[{}/{}] {}", i + 1, total, requests[i].display_command());
+        let body = match result {
+            Ok(outcome) => {
+                let out = if outcome.output.is_empty() {
+                    "(no output)".to_string()
+                } else {
+                    outcome.output.clone()
+                };
+                format!("{} (exit {})\n{}", header, outcome.code.unwrap_or(-1), out)
+            }
+            Err(msg) => format!("{} failed\n{}", header, msg),
+        };
+        sections.push(body);
+    }
+    if results.len() < total {
+        sections.push(format!(
+            "[batch stopped after command {}/{}: failure, remaining commands not run]",
+            results.len(),
+            total
+        ));
+    }
+    Ok(truncate_utf8_safe(&sections.join("\n"), max_bytes))
+}
+
+/// Run one agent SSH session (or batch) request end to end:
+/// parse/scope, popup approval, spawn, stream, log, return combined
+/// output for the hub.
+///
+/// `Ok(None)` means the command was not ssh at all (caller falls
+/// through to the one-shot path). `Err` is a rejection/failure message
+/// for the hub reply; nothing ran, or the session failed loud.
+pub fn run_agent_ssh_capture(
+    app: &AppHandle,
+    command: &str,
+    config: &SshConfig,
+    max_bytes: usize,
+) -> Result<Option<String>, String> {
+    if let Some(batch) = parse_ssh_batch_command(command)? {
+        return run_agent_ssh_batch(app, &batch, config, max_bytes).map(Some);
+    }
+    let request = match parse_ssh_command(command)? {
+        Some(request) => request,
+        None => return Ok(None),
+    };
+    let display = request.display_command();
+    ensure_not_busy(&display)?;
+    let key_path = ensure_key(app, config, &display)?;
+    request_approval(
+        app,
+        &request.host,
+        &request.user,
+        &display,
+        &display,
+        config,
+    )?;
+    match run_approved(app, &request, config, &key_path) {
+        Ok(outcome) => {
             let output = if outcome.output.is_empty() {
                 format!(
                     "(no output, {}, exit code {})",
@@ -625,15 +886,7 @@ pub fn run_agent_ssh_capture(
             };
             Ok(Some(truncate_utf8_safe(&output, max_bytes)))
         }
-        Err(msg) => {
-            log_session_event(&format!("failed {}: {}", msg, display));
-            emit_line(
-                app,
-                "stderr",
-                format!("[agent] SSH session failed: {}", msg),
-            );
-            Err(format!("rejected: {}", msg))
-        }
+        Err(msg) => Err(format!("rejected: {}", msg)),
     }
 }
 
@@ -788,6 +1041,87 @@ mod tests {
         )
         .expect("session runs");
         assert_eq!(outcome.end, SessionEnd::IdleTimeout);
+    }
+
+    #[test]
+    fn parse_ssh_batch_plain_multiline_lists_every_command() {
+        // GIVEN a plain multiline batch:
+        let parsed = parse_ssh_batch_command(
+            "ssh-batch cobble@bot\nhostname\ntail -n 5 /home/cobble/helix/logs/error_log.md",
+        );
+        // WHEN parsed, THEN both commands are scoped and listed numbered:
+        let batch = parsed.expect("valid").expect("batch");
+        assert_eq!(batch.remote_commands.len(), 2);
+        assert_eq!(
+            batch.display_commands(),
+            "[1/2] ssh cobble@bot hostname\n[2/2] ssh cobble@bot tail -n 5 /home/cobble/helix/logs/error_log.md"
+        );
+    }
+
+    #[test]
+    fn parse_ssh_batch_json_form_is_scoped() {
+        // GIVEN the JSON envelope form:
+        let parsed = parse_ssh_batch_command(
+            r#"{"how":"ssh-batch","target":"cobble@bot","commands":["hostname","uptime"]}"#,
+        );
+        // WHEN parsed, THEN same batch shape:
+        let batch = parsed.expect("valid").expect("batch");
+        assert_eq!(batch.host, "bot");
+        assert_eq!(batch.remote_commands.len(), 2);
+    }
+
+    #[test]
+    fn parse_ssh_batch_with_bad_member_is_rejected_wholesale() {
+        // GIVEN one good and one operator-smuggling command:
+        // WHEN parsed, THEN the whole batch is rejected, no popup:
+        assert!(
+            parse_ssh_batch_command("ssh-batch cobble@bot\nhostname\nuptime; rm -rf /").is_err()
+        );
+        assert!(parse_ssh_batch_command("ssh-batch root@bot\nhostname\nuptime").is_err());
+        assert!(parse_ssh_batch_command("ssh-batch cobble@example.com\nhostname\nuptime").is_err());
+        assert!(parse_ssh_batch_command("ssh-batch cobble@bot\nhostname").is_err());
+    }
+
+    #[test]
+    fn parse_ssh_batch_with_non_batch_command_returns_none() {
+        // GIVEN single ssh and one-shot commands:
+        // WHEN parsed as batch, THEN none (single path preserved):
+        assert_eq!(parse_ssh_batch_command("ssh cobble@bot hostname"), Ok(None));
+        assert_eq!(parse_ssh_batch_command("hostname"), Ok(None));
+    }
+
+    #[test]
+    fn run_batch_sequence_stops_at_first_failure() {
+        // GIVEN three requests, the second failing:
+        let requests = vec![
+            SshRequest {
+                host: "bot".into(),
+                user: "cobble".into(),
+                remote_command: vec!["a".into()],
+            },
+            SshRequest {
+                host: "bot".into(),
+                user: "cobble".into(),
+                remote_command: vec!["b".into()],
+            },
+            SshRequest {
+                host: "bot".into(),
+                user: "cobble".into(),
+                remote_command: vec!["c".into()],
+            },
+        ];
+        let mut ran = Vec::new();
+        // WHEN run sequentially, THEN the third never runs:
+        let results = run_batch_sequence(&requests, |i, _| {
+            ran.push(i);
+            Ok(SessionOutcome {
+                code: Some(if i == 1 { 1 } else { 0 }),
+                output: String::new(),
+                end: SessionEnd::Exited,
+            })
+        });
+        assert_eq!(ran, vec![0, 1]);
+        assert_eq!(results.len(), 2);
     }
 
     #[test]

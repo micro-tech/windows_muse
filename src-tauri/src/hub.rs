@@ -20,10 +20,15 @@
 //!   Unix; the user's own profile dir on Windows). No token is ever in the
 //!   repo, in code, or in chat. If the config is missing or the token is a
 //!   placeholder, the watchers stay disabled and the UI says so.
-//! - On the FIRST poll each watcher seeds its cursor to the newest message id
-//!   WITHOUT handling anything, so restarting the app never re-runs old
-//!   commands (the same cursor-seed discipline Helix uses) — and never
-//!   lights up the pane from a stale `crew` post.
+//! - Durable cursor (task 8): the newest handled message id is persisted
+//!   in the app config dir and saved BEFORE handling each message
+//!   (at-most-once), so restarts and failed polls never replay old
+//!   commands. First run seeds from `/api/rooms` newest id — seeding
+//!   from a 50-message page replayed everything past the page, which
+//!   is how duplicate SSH approvals happened live. Poll failures back
+//!   off (5s doubling to 60s), a single transient failure is not shown
+//!   in the UI, and every failure/recovery is logged to
+//!   `logs/hub-watcher.log`.
 //! - Agent commands go through the same allowlist as the terminal module, so
 //!   a hub message can only run a read-only allowlisted command.
 //! - Addressing: a structured `!` message carrying a `to` field is for one
@@ -44,12 +49,15 @@
 //! - Output posted back is capped at ~7500 bytes (the hub caps messages at
 //!   8 KB), truncated on a UTF-8 char boundary.
 
-use crate::config::{load_hub_config, HubConfig};
+use crate::config::{app_config_dir, load_hub_config, HubConfig};
 use crate::terminal::run_agent_command_capture;
 use serde_json::Value;
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager};
 
 /// How often the watchers poll the hub.
@@ -58,6 +66,103 @@ const POLL_INTERVAL: Duration = Duration::from_secs(5);
 const CONFIG_RETRY_INTERVAL: Duration = Duration::from_secs(10);
 /// Maximum output bytes posted back to the hub (hub message cap is 8 KB).
 const MAX_POST_BYTES: usize = 7500;
+/// Backoff cap after repeated poll failures.
+const MAX_BACKOFF: Duration = Duration::from_secs(60);
+/// Consecutive failures before the error is shown in the UI. One
+/// transient failure stays invisible; it is still logged.
+const UI_ERROR_THRESHOLD: u32 = 2;
+
+/// Delay before the next poll after `consecutive_failures` failures:
+/// 5s, 10s, 20s, 40s, then capped at 60s.
+fn backoff_delay(consecutive_failures: u32) -> Duration {
+    if consecutive_failures == 0 {
+        return POLL_INTERVAL;
+    }
+    let shift = (consecutive_failures - 1).min(4);
+    (POLL_INTERVAL * (1 << shift)).min(MAX_BACKOFF)
+}
+
+/// Tracks consecutive poll failures for backoff + UI suppression.
+#[derive(Default)]
+struct FailureTracker {
+    consecutive: u32,
+}
+
+impl FailureTracker {
+    /// Record a failure; true when it should be shown in the UI.
+    fn record_failure(&mut self) -> bool {
+        self.consecutive += 1;
+        self.consecutive >= UI_ERROR_THRESHOLD
+    }
+    fn record_success(&mut self) -> bool {
+        let recovered = self.consecutive > 0;
+        self.consecutive = 0;
+        recovered
+    }
+}
+
+/// Durable dedupe cursor: only ids above the cursor are handled, and
+/// accepting an id advances the cursor immediately.
+#[derive(Default)]
+struct PollCursor {
+    last_seen_id: Option<u64>,
+}
+
+impl PollCursor {
+    fn accept(&mut self, id: u64) -> bool {
+        if let Some(last) = self.last_seen_id {
+            if id <= last {
+                return false;
+            }
+        }
+        self.last_seen_id = Some(id);
+        true
+    }
+}
+
+fn cursor_path() -> Option<PathBuf> {
+    app_config_dir().map(|dir| dir.join("hub-cursor.json"))
+}
+
+fn load_cursor(path: &Path) -> Option<u64> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let value: Value = serde_json::from_str(&text).ok()?;
+    value.get("command_last_seen_id").and_then(|v| v.as_u64())
+}
+
+fn save_cursor(path: &Path, id: u64) {
+    if let Some(dir) = path.parent() {
+        if std::fs::create_dir_all(dir).is_err() {
+            return;
+        }
+    }
+    // Atomic replace so a crash mid-write cannot corrupt the cursor
+    // into replaying old commands.
+    let tmp = path.with_extension("json.tmp");
+    let body = format!("{{\"command_last_seen_id\":{}}}", id);
+    if std::fs::write(&tmp, body).is_ok() {
+        let _ = std::fs::rename(&tmp, path);
+    }
+}
+
+fn log_hub_event(event: &str) {
+    let Some(dir) = app_config_dir() else { return };
+    let log_dir = dir.join("logs");
+    if std::fs::create_dir_all(&log_dir).is_err() {
+        return;
+    }
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if let Ok(mut file) = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log_dir.join("hub-watcher.log"))
+    {
+        let _ = writeln!(file, "{} {}", secs, event);
+    }
+}
 
 /// Status the UI shows for the hub watcher. Stored in app state and served by
 /// the `get_hub_status` command.
@@ -104,10 +209,12 @@ pub fn start_hub_watcher(app: AppHandle) {
 /// the bottom terminal and posts the output back.
 fn start_command_watcher(app: AppHandle, client: reqwest::blocking::Client) {
     thread::spawn(move || {
-        // Cursor: the newest message id seen. Seeded on the first poll without
-        // handling anything, so a restart never re-runs old commands.
-        let mut last_seen_id: Option<u64> = None;
-        let mut seeded = false;
+        // Durable cursor: handled ids survive restarts and failed polls.
+        let cursor_file = cursor_path();
+        let mut cursor = PollCursor {
+            last_seen_id: cursor_file.as_deref().and_then(load_cursor),
+        };
+        let mut failures = FailureTracker::default();
 
         loop {
             let Some(config) = load_hub_config() else {
@@ -122,46 +229,90 @@ fn start_command_watcher(app: AppHandle, client: reqwest::blocking::Client) {
                 thread::sleep(CONFIG_RETRY_INTERVAL);
                 continue;
             };
-            set_status(&app, true, None, &config.agent_name);
 
-            let result = poll_room(
-                &client,
-                &config,
-                "command",
-                &mut last_seen_id,
-                &mut seeded,
-                &mut |message| {
-                    let sender = message.get("sender").and_then(|s| s.as_str()).unwrap_or("");
-                    let text = message.get("body").and_then(|b| b.as_str()).unwrap_or("");
-                    if !config.allowed_senders.iter().any(|s| s == sender) {
-                        return;
-                    }
-                    let Some(command) = text.strip_prefix('!').map(str::trim) else {
-                        return;
-                    };
-                    if command.is_empty() {
-                        return;
-                    }
-                    // Addressing (spec §4 step 4): a structured `!` message
-                    // carrying a `to` field is for one agent only. If it
-                    // names someone else, ignore it entirely — no run, no
-                    // reply, no terminal display. Plain `!` commands (not
-                    // JSON) and broadcasts (no `to`) run as before.
-                    if let Ok(json) = serde_json::from_str::<Value>(command) {
-                        if let Some(to) = json.get("to").and_then(|v| v.as_str()) {
-                            if to != config.agent_name {
-                                return;
-                            }
+            // First run (no durable cursor): seed to the room's newest
+            // id WITHOUT handling anything. Seeding from a message page
+            // replayed old commands past the page size.
+            let result = if cursor.last_seen_id.is_none() {
+                match fetch_room_last_id(&client, &config, "command") {
+                    Ok(last_id) => {
+                        // Empty room: seed at 0 so the first real
+                        // message is handled, not seeded past.
+                        cursor.last_seen_id = Some(last_id.unwrap_or(0));
+                        if let (Some(path), Some(id)) = (&cursor_file, last_id) {
+                            save_cursor(path, id);
                         }
+                        log_hub_event(&format!("cursor seeded at {:?}", last_id));
+                        Ok(())
                     }
-                    handle_agent_command(&client, &config, &app, command, message_id(message));
-                },
-            );
+                    Err(err) => Err(err),
+                }
+            } else {
+                match fetch_messages(&client, &config, "command", cursor.last_seen_id) {
+                    Ok(messages) => {
+                        for message in &messages {
+                            let Some(id) = message_id(message) else {
+                                continue;
+                            };
+                            if !cursor.accept(id) {
+                                continue;
+                            }
+                            // Save BEFORE handling: a crash or restart
+                            // mid-command must never replay it.
+                            if let Some(path) = &cursor_file {
+                                save_cursor(path, id);
+                            }
+                            let sender =
+                                message.get("sender").and_then(|s| s.as_str()).unwrap_or("");
+                            let text = message.get("body").and_then(|b| b.as_str()).unwrap_or("");
+                            if !config.allowed_senders.iter().any(|s| s == sender) {
+                                continue;
+                            }
+                            let Some(command) = text.strip_prefix('!').map(str::trim) else {
+                                continue;
+                            };
+                            if command.is_empty() {
+                                continue;
+                            }
+                            // Addressing: a structured `!` message whose
+                            // `to` names someone else is ignored entirely.
+                            if let Ok(json) = serde_json::from_str::<Value>(command) {
+                                if let Some(to) = json.get("to").and_then(|v| v.as_str()) {
+                                    if to != config.agent_name {
+                                        continue;
+                                    }
+                                }
+                            }
+                            handle_agent_command(&client, &config, &app, command, Some(id));
+                        }
+                        Ok(())
+                    }
+                    Err(err) => Err(err),
+                }
+            };
+
             match result {
-                Ok(()) => set_status(&app, true, None, &config.agent_name),
-                Err(err) => set_status(&app, true, Some(err), &config.agent_name),
+                Ok(()) => {
+                    if failures.record_success() {
+                        log_hub_event("hub poll recovered");
+                    }
+                    set_status(&app, true, None, &config.agent_name);
+                    thread::sleep(POLL_INTERVAL);
+                }
+                Err(err) => {
+                    let show = failures.record_failure();
+                    log_hub_event(&format!(
+                        "hub poll failed ({} consecutive): {}",
+                        failures.consecutive, err
+                    ));
+                    // A single transient failure does not flash in the
+                    // top bar; repeated failures do.
+                    if show {
+                        set_status(&app, true, Some(err), &config.agent_name);
+                    }
+                    thread::sleep(backoff_delay(failures.consecutive));
+                }
             }
-            thread::sleep(POLL_INTERVAL);
         }
     });
 }
@@ -186,78 +337,74 @@ fn set_status(app: &AppHandle, configured: bool, last_error: Option<String>, age
     );
 }
 
-/// One poll cycle for one room: fetch new messages since the cursor, advance
-/// the cursor, and call `handle` for each new message.
-///
-/// On the FIRST poll the cursor is seeded to the newest message id WITHOUT
-/// calling `handle`, so restarting the app never replays old room traffic
-/// (the same cursor-seed discipline Helix uses).
-fn poll_room(
+/// Newest message id in a room, from `/api/rooms`. Used only to seed
+/// a first-run cursor so old room traffic is never handled.
+fn fetch_room_last_id(
     client: &reqwest::blocking::Client,
     config: &HubConfig,
     room: &str,
-    last_seen_id: &mut Option<u64>,
-    seeded: &mut bool,
-    handle: &mut dyn FnMut(&Value),
-) -> Result<(), String> {
-    let mut url = format!(
-        "{}/api/messages?room={}&limit=50",
-        config.hub_url.trim_end_matches('/'),
-        room
-    );
-    if let Some(since) = *last_seen_id {
-        url.push_str(&format!("&since={}", since));
-    }
-
+) -> Result<Option<u64>, String> {
+    let url = format!("{}/api/rooms", config.hub_url.trim_end_matches('/'));
     let response = client
         .get(&url)
         .bearer_auth(&config.hub_token)
         .send()
         .map_err(|err| format!("hub GET failed: {}", err))?;
-
     if !response.status().is_success() {
         return Err(format!("hub GET returned {}", response.status()));
     }
     let body: Value = response
         .json()
         .map_err(|err| format!("hub GET returned bad JSON: {}", err))?;
+    let rooms = body.as_array().cloned().unwrap_or_default();
+    for entry in &rooms {
+        if entry.get("name").and_then(|n| n.as_str()) == Some(room) {
+            return Ok(entry.get("last_id").and_then(|v| v.as_u64()));
+        }
+    }
+    Ok(None)
+}
 
-    // The hub returns either `{ "messages": [...] }` or a bare array; accept
-    // both so a shape change does not kill the watcher.
-    let messages: &[Value] = match body.as_array() {
-        Some(messages) => messages,
+/// Fetch messages newer than the cursor. A failed fetch changes no
+/// state: the cursor stays put and the next poll retries the same
+/// window, with dedupe by id as the second line of defense.
+fn fetch_messages(
+    client: &reqwest::blocking::Client,
+    config: &HubConfig,
+    room: &str,
+    since: Option<u64>,
+) -> Result<Vec<Value>, String> {
+    let mut url = format!(
+        "{}/api/messages?room={}&limit=50",
+        config.hub_url.trim_end_matches('/'),
+        room
+    );
+    if let Some(since) = since {
+        url.push_str(&format!("&since={}", since));
+    }
+    let response = client
+        .get(&url)
+        .bearer_auth(&config.hub_token)
+        .send()
+        .map_err(|err| format!("hub GET failed: {}", err))?;
+    if !response.status().is_success() {
+        return Err(format!("hub GET returned {}", response.status()));
+    }
+    let body: Value = response
+        .json()
+        .map_err(|err| format!("hub GET returned bad JSON: {}", err))?;
+    // The hub returns either `{ "messages": [...] }` or a bare array.
+    let messages = match body.as_array() {
+        Some(messages) => messages.clone(),
         None => body
             .get("messages")
             .and_then(|m| m.as_array())
-            .map(|m| m.as_slice())
-            .unwrap_or(&[]),
+            .cloned()
+            .unwrap_or_default(),
     };
-
-    let mut max_id = *last_seen_id;
-    for message in messages {
-        let Some(id) = message_id(message) else {
-            continue;
-        };
-        if let Some(last) = max_id {
-            if id <= last {
-                continue;
-            }
-        }
-        max_id = Some(id);
-
-        // First poll: seed the cursor, do not handle anything.
-        if !*seeded {
-            continue;
-        }
-
-        handle(message);
-    }
-
-    if !*seeded {
-        *seeded = true;
-    }
-    *last_seen_id = max_id;
-    Ok(())
+    let mut messages = messages;
+    messages.sort_by_key(|m| message_id(m).unwrap_or(0));
+    Ok(messages)
 }
 
 /// Extract a numeric message id, accepting either a JSON number or a numeric
@@ -669,5 +816,56 @@ fn post_agent_reply(
                 source: "agent",
             },
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn poll_cursor_accepts_each_id_once() {
+        // GIVEN a cursor at 100:
+        let mut cursor = PollCursor {
+            last_seen_id: Some(100),
+        };
+        // WHEN old, duplicate, and new ids arrive,
+        // THEN only the new id is handled, exactly once:
+        assert!(!cursor.accept(99));
+        assert!(!cursor.accept(100));
+        assert!(cursor.accept(101));
+        assert!(!cursor.accept(101));
+    }
+
+    #[test]
+    fn cursor_persistence_roundtrips_and_corrupt_file_is_none() {
+        // GIVEN a scratch cursor file:
+        let dir = std::env::temp_dir().join(format!("hub-cursor-test-{}", std::process::id()));
+        let path = dir.join("hub-cursor.json");
+        // WHEN saved and loaded, THEN the id survives a restart:
+        save_cursor(&path, 4242);
+        assert_eq!(load_cursor(&path), Some(4242));
+        // WHEN the file is corrupt, THEN None (caller re-seeds to the
+        // newest id instead of replaying):
+        std::fs::write(&path, "not json").unwrap();
+        assert_eq!(load_cursor(&path), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn backoff_doubles_to_cap_and_single_failure_is_suppressed() {
+        // GIVEN repeated poll failures:
+        assert_eq!(backoff_delay(0), Duration::from_secs(5));
+        assert_eq!(backoff_delay(1), Duration::from_secs(5));
+        assert_eq!(backoff_delay(2), Duration::from_secs(10));
+        assert_eq!(backoff_delay(3), Duration::from_secs(20));
+        assert_eq!(backoff_delay(10), Duration::from_secs(60));
+        // WHEN failures are recorded, THEN the first is UI-suppressed
+        // and the second is shown; success resets:
+        let mut tracker = FailureTracker::default();
+        assert!(!tracker.record_failure());
+        assert!(tracker.record_failure());
+        assert!(tracker.record_success());
+        assert!(!tracker.record_failure());
     }
 }

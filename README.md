@@ -50,6 +50,28 @@ An agent may request an interactive SSH session to the R630 by sending `!ssh cob
   3. Verify once by hand from the ASUS: `ssh -i %APPDATA%\muse-windows-app\ssh\id_ed25519_bot cobble@bot hostname` and accept the host key if prompted.
   4. Optional `[ssh]` section in `config.toml` overrides `key_path`, `approval_timeout_secs`, `idle_timeout_secs`, `max_session_secs` (see `config.example.toml`).
 
+### SSH batch mode (task 8)
+
+Several remote commands under **one** approval popup. Plain form, one remote command per line:
+
+```
+!ssh-batch cobble@bot
+hostname
+tail -n 20 /home/cobble/.helix/logs/error_log.md
+```
+
+JSON form: `!{"how":"ssh-batch","target":"cobble@bot","commands":["hostname","uptime"]}`
+
+- 2–10 commands, same scope validation per command (known hosts, `cobble` only, no flags/operators/quotes). One bad member rejects the whole batch before any popup.
+- The popup lists every command numbered. Approve runs them sequentially, each as its own SSH session, with `[i/n]` boundaries in the terminal and hub reply. Deny or expiry runs none.
+- **Stop on failure:** first nonzero exit, timeout/kill, or spawn failure stops the batch; remaining commands do not run and the reply says so.
+- **Nano / interactive editors: not supported for the agent.** The hub watcher thread blocks for the whole session, so follow-up agent input cannot arrive mid-session, and a TUI editor needs raw control bytes (Ctrl-O/Ctrl-X) and terminal size that the line-based piped session does not carry. John can still type into a live session from the terminal (`ssh>` prompt). Batch mode is the multi-command path.
+
+### Hub watcher reliability (task 8)
+
+- **No replays:** the newest handled command-room message id is persisted in `hub-cursor.json` in the app config directory, saved before each command runs. Restarts and failed polls never re-run old commands. First run seeds the cursor from the room's newest id.
+- **Errors:** poll failures are logged to `logs/hub-watcher.log`, retry with backoff (5s doubling to 60s), and a single transient failure does not flash in the top bar — repeated failures do.
+
 ## Hub setup (agent commands)
 
 The watcher needs a hub token. It lives ONLY in an on-machine config file — never in the repo, never in chat.
